@@ -84,6 +84,9 @@ an event replaces the old one; the others stay until they are replaced too.
   "Deep dive 19 Nov 14:05 · at 32.5¢ · fair 30¢" chip on each covered position row (the dive's own fair value, which
   the hunt book takes at its next `pull`), a "Deep dives" list above the page's footer
   and a tab for it at the end of the top menu. It takes out what it put in before, so it can run on its own output.
+  The list carries a small script: the page's Refresh button also re-reads the live `deep/index.json` and redraws the
+  list, the tab's count and the chips, so a dive published after the page was loaded shows (tagged "new") without a
+  reload.
   `deploy.py` runs it before every deploy, so the morning routine's deploys keep the dives and their links without
   refresh.py knowing about them. If the live dives can't be read and there is no local copy, the deploy stops rather
   than wipe them (the next one, minutes later in the morning run, tries again).
