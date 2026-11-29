@@ -405,5 +405,17 @@
    "end": "2026-12-08"
   },
   "why": "Deep dive 19 Nov: fair ~97% vs a 0.88 ask (321 shares). The 7-day average was below the 24.5 needed on 2 of the last 240 days and never in the last 120 (low 25.1); it stands at 28.1 with canal capacity raised from 9 Nov. About +10% after the fee in 19 days. Settles Tue 8 Dec."
+ },
+ {
+  "id": "7334678",
+  "at": "2026-11-29T17:01",
+  "fair": 0.749,
+  "why": "Deep dive 29 Nov: fair ~75% (67-81%) vs a 0.20 ask. Path model: 25 bp steps, no two hikes in a row, Dec hike ~80% (PM 79/81c, Kalshi 81/82c); an April hike needs Dec, then holds in Jan and Mar (38% of paths, April then ~40%), and a March hike cuts April to 2-4%. Hike 25 22.5%, cuts ~1.4%. Tamura (26 Nov): 0.25% once every few months. The book is reward makers quoting a stale mid (YES mids 23/20.5/19.5/28.5/8.3c); risk is an April hike. Settles 28 Apr 2027."
+ },
+ {
+  "id": "7334676",
+  "at": "2026-11-29T17:01",
+  "fair": 0.996,
+  "why": "Deep dive 29 Nov: a 50 bp+ cut on 28 Apr 2027 has ~0.4% (0.1-1.5%). The BoJ is hiking (1.25% after June and Sep 2026, Dec hike ~80%), core inflation is near 3%, the yen near 160 and the Fed is hiking, so only a crisis cuts. The YES side sits at 22/24c because six reward makers hold YES bought at 33-35c and keep quoting it; the NO bid may stay in the 70s for weeks. Settles 28 Apr 2027."
  }
 ]
