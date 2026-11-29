@@ -565,7 +565,62 @@ td.mkt a.deep:hover { background: color-mix(in srgb, var(--accent) 16%, transpar
 #deep-dives .li-title a { color: var(--accent); }
 #deep-dives .faint { color: var(--muted); font-family: var(--mono); font-size: 12.5px; margin-left: 8px; }
 #deep-dives .li-body { max-width: 90ch; }
+#deep-dives .new-dive { font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--accent); margin-left: 8px; padding: 0 6px; border-radius: 4px; border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); }
 </style>"""
+# The page's Refresh button (hunt.py's REFRESH_JS) also re-reads the live deep/index.json, so a dive published after
+# the page was loaded shows without a reload: the list (a "new" tag on dives the page didn't have), the menu tab's
+# count and the position rows' chips, written the way link_brief() writes them. A failed read leaves them as they were.
+LIST_JS = r"""<script id="deep-js">
+(() => {
+  const sec = document.getElementById('deep-dives'), btn = document.getElementById('hunt-refresh');
+  if (!sec || !btn) return;
+  const list = sec.querySelector('ul'), tab = document.querySelector('.topnav a[data-deep] span');
+  const had = new Map([...list.querySelectorAll('li[data-ts]')].map(li => [li.querySelector('a').getAttribute('href'), +li.dataset.ts]));
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#x27;' }[c]));
+  const fmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Copenhagen', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const when = ts => {  // deep.py's when(): "29 Nov 17:01"
+    const p = {};
+    for (const x of fmt.formatToParts(new Date(ts * 1000))) p[x.type] = x.value;
+    return `${p.day} ${p.month.slice(0, 3)} ${p.hour}:${p.minute}`;
+  };
+  const cents = p => (p * 100).toFixed(2).replace(/0+$/, '').replace(/\.$/, '') + '¢';
+  const chip = (d, mk) => {  // link_brief()'s link()
+    let text = `Deep dive ${when(d.ts)}`;
+    if (mk.price != null) text += ` · at ${cents(mk.price)}`;
+    if (mk.fair != null) text += ` · fair ${cents(mk.fair)}`;
+    // href before class, so link_brief()'s chip clean-up (it starts at an a tag whose first attribute is the class) skips this script
+    return `<a href="${esc(d.page)}" class="deep" title="${esc(d.verdict)}">${text}</a>`;
+  };
+  const draw = dives => {
+    dives.sort((a, b) => b.ts - a.ts);
+    list.innerHTML = dives.map(d =>
+      `<li data-ts="${d.ts}"><span class="li-title"><a href="${esc(d.page)}">${esc(d.title)}</a>` +
+      `<span class="faint">${when(d.ts)}</span>${had.get(d.page) === d.ts ? '' : '<span class="new-dive">new</span>'}</span>` +
+      `<span class="li-body">${esc(d.verdict)}</span></li>`).join('');
+    if (tab) tab.textContent = dives.length;
+    const byAsset = new Map(), byEvent = new Map(dives.map(d => [d.event, d]));
+    for (const d of [...dives].reverse())  // oldest first, so an asset ends up with its newest dive
+      for (const mk of d.markets || []) if (mk.asset) byAsset.set(String(mk.asset), [d, mk]);
+    for (const tr of document.querySelectorAll('#hunt-held-table tr[data-token]')) {
+      const meta = tr.querySelector('td.mkt .meta');
+      if (!meta) continue;
+      const a = tr.querySelector('td.mkt > a'), m = a && /^https:\/\/polymarket\.com\/event\/([^"\/?#]+)/.exec(a.getAttribute('href') || '');
+      const ev = m && byEvent.get(m[1]), hit = byAsset.get(tr.dataset.token) || (ev && [ev, {}]);
+      const old = meta.querySelector('a.deep');
+      if (!hit) { if (old) old.remove(); continue; }
+      if (old) old.outerHTML = chip(...hit); else meta.insertAdjacentHTML('beforeend', chip(...hit));
+    }
+  };
+  btn.addEventListener('click', async () => {
+    try {
+      const r = await fetch(`deep/index.json?t=${Date.now()}`, { cache: 'no-store' });
+      if (r.ok) draw(Object.values((await r.json()).dives || {}));
+    } catch (err) {
+      console.warn('deep dives not refreshed:', err);
+    }
+  });
+})();
+</script>"""
 ROW = re.compile(r'(<td class="mkt"><a href="https://polymarket\.com/event/([^"]+)">(.*?)</a>\s*'
                  r'<div class="meta"><span class="side">(.*?)</span>.*?)(</div></td>)', re.S)
 OWN_TABLE = re.compile(r'<div class="table-box" id="positions">.*?</table>', re.S)  # refresh.py's own positions table
@@ -627,14 +682,14 @@ def link_brief(page, index):
     page = OWN_TABLE.sub(lambda t: ROW.sub(chip, t.group(0)), page)
     page = HELD_TABLE.sub(lambda t: HELD_ROW.sub(held_chip, t.group(0)), page)
     items = ''.join(
-        f'<li><span class="li-title"><a href="{html.escape(d["page"])}">{html.escape(d["title"])}</a>'
+        f'<li data-ts="{d["ts"]}"><span class="li-title"><a href="{html.escape(d["page"])}">{html.escape(d["title"])}</a>'
         f'<span class="faint">{when(d["ts"])}</span></span>'
         f'<span class="li-body">{html.escape(d.get("verdict") or "")}</span></li>'
         for d in sorted(dives.values(), key=lambda d: -d['ts']))
     block = (f'{LIST_CSS}<section id="deep-dives"><h2>Deep dives</h2>'
              f'<p class="wx-note">Every hour a run looks for up to {MAX_DIVES} events whose price moved, that moved the '
              f'24h P/L, and that have no recent deep dive at the current price. A newer deep dive of an event replaces '
-             f'the older one.</p><ul>{items}</ul></section>\n  ')
+             f'the older one.</p><ul>{items}</ul>{LIST_JS}</section>\n  ')
     tab = (f'<span class="sep" data-deep aria-hidden="true"></span>'
            f'<a data-deep href="#deep-dives">Deep dives<span>{len(dives)}</span></a>')
     page = TABS.sub(lambda m: m.group(1) + tab + m.group(2), page, count=1)  # last: the list is at the foot of the page
