@@ -37,6 +37,15 @@ Live at https://morningbrief.dorup.dk (Vercel project `nothing-ever-happens-book
   positions that moved most since, either way (`TAIL_DRIVERS`). Against Polymarket's own steps on 1–15 Nov the
   estimate was off by $8 typically and $32 at most, with no drift. If the positions can't be rebuilt, the tail is
   the last value held flat ("No update from Polymarket since …"). Price histories are fetched `WORKERS` (8) at once.
+  Between two recorded values the line is filled in the same way over the last month (`FINE`, as far back as the
+  half-hourly prices go): `filled_gaps()` follows `Book.total()` from the earlier value and spreads what it misses at
+  the later one evenly across the gap, so the line still meets every value Polymarket recorded. Before this, the line
+  held each value flat until the hour before the next, and on 30 Nov a $180 swing between 03:00 and 10:00 showed as a
+  flat line. A gap where the rebuild misses by more than `FILL_MISS` ($40, or 25% of its own range) keeps the flat
+  line: a snapshot can itself be off (23 Nov 11:00 recorded −$298 against −$63 rebuilt). Filled points come every
+  30 min on 1D, hourly on 1W and 6-hourly on 1M (`FILL_STEPS`, `FILL_POINTS`), and the hover says "from prices,
+  between updates" inside a filled gap. A period that opens inside a filled gap is measured from the filled value, so
+  its headline can differ from polymarket.com's, which counts from the last value recorded before the window opens.
   The chart's callouts use the short names in `labels.json` (market question without its deadline → name, e.g.
   "Supreme Court vacancy"). A market missing from it gets a rule-made name and a `pnl: callout ... was made by rule`
   line in the output; add an entry to fix a clumsy one.
