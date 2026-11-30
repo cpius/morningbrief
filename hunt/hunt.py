@@ -2374,7 +2374,8 @@ def render(st, main, extra, noask, held, kl=None):
   .moves-close:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
   .moves-list {{ list-style: none; margin: 0; padding: 0; display: grid; gap: 0 28px;
                  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }}
-  .moves-list li {{ display: grid; grid-template-columns: minmax(0, 1fr) auto 64px; gap: 4px 16px; align-items: baseline; padding: 11px 0;
+  /* the change column fits "won 100¢" */
+  .moves-list li {{ display: grid; grid-template-columns: minmax(0, 1fr) auto 72px; gap: 4px 16px; align-items: baseline; padding: 11px 0;
                     border-top: 1px solid var(--rule); }}
   .moves-list a {{ font-weight: 600; line-height: 1.35; }}
   .moves-list .sub {{ grid-column: 1; grid-row: 2 / span 2; font-size: 12px; color: var(--muted); margin-top: 2px; font-family: inherit; white-space: normal; }}
@@ -2627,13 +2628,16 @@ REFRESH_JS = r"""
   };
   // The wallet's open positions now (token → shares and average price), or null when Polymarket doesn't answer.
   // The same filter as sync_positions() in hunt.py: not yet redeemable, priced strictly between 0 and 1.
+  // Its .settled holds the ones whose market has settled (redeemable), with what a share pays: 1 won, 0 lost.
   const positions = async () => {
     if (!btn.dataset.wallet) return null;
     try {
       const r = await fetch(`https://data-api.polymarket.com/v2/positions?user=${btn.dataset.wallet}&limit=500&filter_amount=0.1`);
       if (!r.ok) return null;
-      return new Map(((await r.json()).data || []).filter(x => !x.redeemable && +x.current_price > 0 && +x.current_price < 1)
-        .map(x => [x.token_id, { size: Math.round(x.current_size * 100) / 100, avg: +x.avg_price }]));
+      const data = (await r.json()).data || [], own = x => ({ size: Math.round(x.current_size * 100) / 100, avg: +x.avg_price });
+      const open = new Map(data.filter(x => !x.redeemable && +x.current_price > 0 && +x.current_price < 1).map(x => [x.token_id, own(x)]));
+      open.settled = new Map(data.filter(x => x.redeemable).map(x => [x.token_id, { ...own(x), paid: +x.current_price >= 0.5 ? 1 : 0 }]));
+      return open;
     } catch (err) {
       return null;
     }
@@ -2737,23 +2741,52 @@ REFRESH_JS = r"""
       if (window.sparkHover) window.sparkHover(slot.firstChild);
     });
   };
+  // Whether a market is decided, from its book alone: no buyers left and sellers at 0.1–0.2¢ (lost), or the reverse (won)
+  const bookCall = b => b.bid == null && b.ask != null && b.ask <= 0.002 ? 0 : b.ask == null && b.bid != null && b.bid >= 0.998 ? 1 : null;
+  // A move whose quote vanished or whose book reads as decided: did it settle, at 0 or 100? Polymarket's Gamma API says
+  // whether a result is proposed to the oracle (UMA) or resolved; the price then says which side. Sets m.paid (1 won,
+  // 0 lost) and m.state; a market with neither keeps "gone" unless its book reads as decided.
+  const settle = async moves => {
+    const ask = moves.filter(m => m.paid == null && (m.now == null || m.call != null));
+    const info = new Map();
+    for (let i = 0; i < ask.length; i += 20) {
+      try {
+        const q = ask.slice(i, i + 20).map(m => `clob_token_ids=${m.token}`).join('&');
+        const r = await fetch(`https://gamma-api.polymarket.com/markets?${q}`);
+        if (!r.ok) continue;
+        for (const mk of await r.json()) {
+          const ids = JSON.parse(mk.clobTokenIds || '[]'), ps = JSON.parse(mk.outcomePrices || '[]');
+          const st = { resolved: 'settled', proposed: 'result proposed' }[mk.umaResolutionStatus] || null;
+          ids.forEach((t, k) => info.set(t, { st, p: +ps[k] }));
+        }
+      } catch (err) { /* those moves fall back to their book */ }
+    }
+    for (const m of ask) {
+      const g = info.get(m.token);
+      if (g && g.st && !isNaN(g.p)) { m.paid = g.p >= 0.5 ? 1 : 0; m.state = g.st; }
+      else if (m.call != null) { m.paid = m.call; m.state = 'no result yet'; }
+    }
+  };
   const showMoves = (moves, total) => {
     if (!box) return;
     const list = box.querySelector('#moves-list');
-    // a quote that appeared or vanished outranks any move in cents; then the bigger move first
-    moves.sort((a, b) => (b.d == null) - (a.d == null) || Math.abs(b.d || 0) - Math.abs(a.d || 0));
+    // a settled or decided market first, then a quote that appeared or vanished, then the bigger move in cents
+    moves.sort((a, b) => (b.paid != null) - (a.paid != null) || (b.d == null) - (a.d == null) || Math.abs(b.d || 0) - Math.abs(a.d || 0));
     const seenTok = new Set(), uniq = moves.filter(m => !seenTok.has(m.token) && seenTok.add(m.token));
     box.querySelector('#moves-since').textContent = `Since ${sinceText()}`;
     list.innerHTML = uniq.slice(0, TOP).map((m, i) => {
-      const tone = m.good ? 'up' : 'down';
-      const d = m.d == null ? (m.now == null ? 'gone' : 'new')
+      // a decided market says how it ends for the pick's side: lost 0¢ or won 100¢, whether or not you hold it
+      const tone = m.paid != null ? (m.paid ? 'up' : 'down') : m.good ? 'up' : 'down';
+      const d = m.paid != null ? (m.paid ? 'won 100¢' : 'lost 0¢') : m.d == null ? (m.now == null ? 'gone' : 'new')
         : `${m.d > 0 ? '+' : '−'}${Math.abs(m.d * 100).toFixed(1).replace(/\.0$/, '')}¢`;
       // a position: what it cost and its average entry, e.g. "$309 @ 0.42"
       const held = m.own && m.own.size > 0 && m.own.avg > 0 ? `$${Math.round(m.own.size * m.own.avg).toLocaleString('en-US')} @ ${px(m.own.avg)}` : 'held';
-      // which quote the change tracks shows in the prices line (in ink), so the line doesn't name it
-      const sub = [m.side, m.kind === 'bid' ? held : '', m.rec].filter(Boolean).join(' · ');
+      // which quote the change tracks shows in the prices line (in ink), so the line doesn't name it; a decided market
+      // says whether it has settled instead of the Rec call
+      const sub = [m.side, m.kind === 'bid' ? held : '', m.paid != null ? m.state : m.rec].filter(Boolean).join(' · ');
       // the market on Polymarket, in a new tab so the refreshed prices stay on screen
-      return `<li><a href="${esc(m.href)}" target="_blank" rel="noopener">${esc(m.name)}</a><span class="chg">${px(m.prev)} → ${px(m.now)}</span>` +
+      return `<li><a href="${esc(m.href)}" target="_blank" rel="noopener">${esc(m.name)}</a>` +
+             `<span class="chg">${px(m.prev)} → ${m.paid != null ? m.paid : px(m.now)}</span>` +
              `<span class="d ${tone}">${d}</span><div class="sub">${esc(sub)}</div><span class="mchart" data-i="${i}"></span>` +
              `<span class="prices">${['bid', 'ask'].map(k => k === m.kind ? `<b>${k} ${px(m[k])}</b>` : `${k} ${px(m[k])}`).join(' · ')} · ` +
              `${m.fair == null ? 'no fair value yet' : 'fair ' + fv(m.fair)}</span></li>`;  // fair as built, never recomputed
@@ -2765,7 +2798,11 @@ REFRESH_JS = r"""
     box.querySelector('#moves-foot').textContent = uniq.length
       ? `${uniq.length} of ${total} prices moved since the build${uniq.length > TOP ? `; the ${TOP} biggest are shown` : ''}. ` +
         'Green is good for you: a cheaper ask, or a higher bid on a position. The chart is Polymarket\'s price since the build, ' +
-        'the dashed line its level then. Bid and ask are the book now; fair is my estimate from the build, not redone.'
+        'the dashed line its level then. Bid and ask are the book now; fair is my estimate from the build, not redone.' +
+        (uniq.slice(0, TOP).some(m => m.paid != null)
+          ? ' Lost 0¢ or won 100¢: the market is decided for that side. Settled means Polymarket pays out (redeem it); ' +
+            'result proposed means the result waits out its challenge window at Polymarket\'s oracle; no result yet means ' +
+            'only the book says so (no buyers left and sellers at 0.1¢, or the reverse).' : '')
       : '';
     box.hidden = false; showTab(true);
     drawCharts(uniq.slice(0, TOP));
@@ -2788,12 +2825,14 @@ REFRESH_JS = r"""
       const by = new Map(books.map(b => [b.asset_id, top(b)]));
       const moves = [];
       for (const el of rows) {
-        if (pos && el.tagName === 'TR') markHeld(el, pos.get(el.dataset.token));  // bought or sold since the build
-        const b = by.get(el.dataset.token);
+        // a settled market you hold (redeemable, its book closed) stays held until you redeem it
+        const done = pos && pos.settled.get(el.dataset.token);
+        if (pos && el.tagName === 'TR') markHeld(el, pos.get(el.dataset.token) || done);  // bought or sold since the build
+        const b = by.get(el.dataset.token) || (done ? { bid: null, ask: null } : null);
         if (!b) continue;
         const { kind, prev } = quote(el), now = b[kind] || null;
-        if (el.tagName === 'LI') noSeller(el, b); else if (el.dataset.size) held(el, b); else pick(el, b);
-        if (prev == null && now == null) continue;
+        if (!done) { if (el.tagName === 'LI') noSeller(el, b); else if (el.dataset.size) held(el, b); else pick(el, b); }
+        if (prev == null && now == null && !done) continue;
         const d = prev == null || now == null ? null : now - prev;
         if (d != null && Math.abs(d) < 5e-4) continue;
         const up = d == null ? now != null : d > 0;  // the quote rose, or one appeared
@@ -2801,15 +2840,17 @@ REFRESH_JS = r"""
         const call = tr && cell(el, 'Rec') && cell(el, 'Rec').querySelector('b');
         const fair = num(el.dataset.fair);
         // shares and average entry: the wallet now, else the build's (a position row's data-size/data-avg)
-        const own = kind !== 'bid' ? null : (pos && pos.get(el.dataset.token)) || { size: num(el.dataset.size), avg: num(el.dataset.avg) };
+        const own = kind !== 'bid' ? null : (pos && pos.get(el.dataset.token)) || done || { size: num(el.dataset.size), avg: num(el.dataset.avg) };
         // the chart's last point: the book's midpoint, which Polymarket shows as the price while the spread is 10¢ or less
         const mid = b.bid && b.ask && b.ask - b.bid <= 0.1 + 1e-9 ? (b.bid + b.ask) / 2 : null;
         moves.push({ token: el.dataset.token, kind, prev, now, d, good: kind === 'bid' ? up : d == null ? up : !up,
                      fair, own, mid, bid: b.bid || null, ask: b.ask || null, href: a ? a.getAttribute('href') : '#',
                      name: a ? a.textContent : '', side: side ? side.textContent : '',
-                     rec: call ? call.textContent : '' });
+                     rec: call ? call.textContent : '', call: bookCall(b),
+                     ...(done ? { paid: done.paid, state: 'settled' } : {}) });
       }
       const t = new Date().toLocaleTimeString('en-GB', { timeZone: 'Europe/Copenhagen', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      await settle(moves);
       showMoves(moves, by.size);
       document.dispatchEvent(new CustomEvent('hunt:refreshed'));  // SORT_JS re-sorts the positions at the new figures
       when.textContent = t.slice(0, 5);
