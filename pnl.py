@@ -1,8 +1,9 @@
 """Profit/loss chart for the brief: Polymarket's own P/L line, its biggest swings labelled with the positions behind them.
 
 The line is `trade_pnl` from the Data API, the number polymarket.com plots under Profit/Loss. The API only records a
-new value on some hours, so a swing runs from one recorded value to another. To say what drove a swing, every position
-is rebuilt from the wallet's fills and the Data API's price history and its P/L is compared across the same two moments.
+new value every few hours. To say what drove a swing, every position is rebuilt from the wallet's fills and the Data
+API's price history and its P/L is compared across the same two moments. Over the last month the same rebuild also
+fills in the line between two recorded values, so a stretch with no update doesn't show as flat.
 """
 import bisect, datetime, json, os, re, time, urllib.parse
 from collections import defaultdict
@@ -20,6 +21,10 @@ MAX_DRIVERS = 3   # positions named per swing
 DRIVER_MIN = 0.05  # ... each at least this share of the swing
 STALE = 3 * HOUR  # when the API's last recorded value is this old, the line carries on as a dashed estimate
 TAIL_DRIVERS = 4  # positions named under the estimate's note, either way
+FINE = 29 * DAY   # how far back the Data API's half-hourly prices reach, so the gaps between recorded values can be filled
+FILL_STEPS = (1800, 3600, 7200, 21600, 43200)  # a filled gap gets a point every this many seconds: the finest step
+FILL_POINTS = 200                              # ... that keeps the period under this many points (1W hourly, as the site)
+FILL_MISS = (40, 0.25)  # a gap is filled only when the rebuild lands within $40, or 25% of its own range, of the next value
 WORKERS = 8       # price histories fetched at once (the Data API took 16 without a 503 on 15 Nov; 3 was 5x slower)
 
 
@@ -261,6 +266,27 @@ def snapshots(points):
     return out
 
 
+def filled_gaps(total, snaps, since):
+    """The gaps between recorded values that the positions fill in: {gap start: (gap end, the line's value at t)}.
+
+    The API takes a snapshot only every few hours, at no fixed time: on 29-30 Nov at 12, 18, 19, 23, 02, 03, 10 and 13,
+    and the line drawn straight from 03 to 10 hid a $180 swing. Inside a gap the line follows the rebuilt P/L from the
+    value recorded at its start; whatever the rebuild misses at the next value is spread evenly across the gap, so the
+    line still meets every recorded value. On 1-30 Nov the rebuild missed by $9 typically, but it can be far off when a
+    snapshot itself is (23 Nov 11:00 said -$298 against -$63 rebuilt): such a gap keeps the plain line."""
+    out = {}
+    for (ta, va), (tb, vb) in zip(snaps, snaps[1:]):
+        if ta < since:
+            continue
+        b0 = total(ta)
+        miss = vb - va - (total(tb) - b0)
+        seen = [total(t) for t in range(ta, tb + 1, FILL_STEPS[0])]
+        if abs(miss) > max(FILL_MISS[0], FILL_MISS[1] * (max(seen) - min(seen))):
+            continue
+        out[ta] = (tb, lambda t, ta=ta, va=va, tb=tb, b0=b0, miss=miss: va + total(t) - b0 + miss * (t - ta) / (tb - ta))
+    return out
+
+
 def tail_note(book, tail):
     """The estimated stretch as one more note: its change, and the positions that moved most since, either way."""
     (ta, va), (tb, vb) = tail[0], tail[-1]
@@ -294,27 +320,47 @@ def build(get, pages, wallet, now):
             tail = [(t, rec_v + book.total(t) - at_rec) for t in times]
         else:
             tail = [(recorded, rec_v), (now, rec_v)]
+    gaps = {}
+    if book:
+        memo = {}
+        total = lambda t: memo[t] if t in memo else memo.setdefault(t, book.total(t))
+        gaps = filled_gaps(total, snaps, now - FINE)
     jan1 = datetime.datetime(datetime.datetime.fromtimestamp(now).year, 1, 1).timestamp()
     out = []
     for key, label, span in PERIODS:
         start = jan1 if key == 'YTD' else first_t if span is None else last_t - span + HOUR
         if start <= first_t:  # the wallet is younger than the window: measured from zero, like the site
-            start, base = first_t, 0.0
+            start = first_t
         else:
-            start, base = next((x['timestamp'], x['trade_pnl']) for x in points if x['timestamp'] >= start)
-        # (shown from, value, recorded at): the window's opening value, then each value recorded inside it
-        opening = [s for s in snaps if s[0] <= start][-1]
-        series = [(start, opening[1], opening[0])] + [(t, v, t) for t, v in snaps if t > start]
+            start = next(x['timestamp'] for x in points if x['timestamp'] >= start)
+        fill = next((s for s in FILL_STEPS if (last_t - start) / s <= FILL_POINTS), FILL_STEPS[-1])
+        # (shown from, value, recorded at, filled to the next point): the window's opening value, each value recorded
+        # inside it and, inside a filled gap, a point every `fill` seconds
+        inside = [s for s in snaps if s[0] <= start][-1:] + [s for s in snaps if s[0] > start]
+        series = []
+        for ta, va in inside:
+            g = gaps.get(ta)
+            if ta >= start:
+                series.append((ta, va, ta, bool(g)))
+            elif g and start < g[0]:  # the window opens inside a filled gap: on the filled line
+                series.append((start, g[1](start), start, True))
+            else:
+                series.append((start, va, ta, False))
+            if g:
+                series += [(t, g[1](t), t, True) for t in range(ta - ta % fill + fill, g[0], fill) if t > start]
+        base = 0.0 if start == first_t else series[0][1]
         notes = []
-        vals = [v for _, v, _ in series]
-        for a, b in moves([t for t, _, _ in series], swings(vals), last_t - start):
+        vals = [s[1] for s in series]
+        for a, b in moves([s[0] for s in series], swings(vals), last_t - start):
             d = series[b][1] - series[a][1]
             if abs(d) < MOVE_MIN * (max(vals) - min(vals)):
                 continue
-            # pinned on the step that carries the swing past its halfway mark
+            # pinned on the step that carries the swing past its halfway mark: the middle of a filled stretch, or of
+            # the hour a plain line ramps over
             step = next(i for i in range(a + 1, b + 1) if abs(series[i][1] - series[a][1]) >= abs(d) / 2)
+            t0 = series[step - 1][0] if series[step - 1][3] else max(series[step - 1][0], series[step][0] - HOUR)
             note = dict(t0=series[a][0], t1=series[b][0], d=d, drivers=[], rest=None, rebuilt=None,
-                        at=series[step][0] - HOUR / 2, v=(series[step][1] + series[step - 1][1]) / 2 - base)
+                        at=(t0 + series[step][0]) / 2, v=(series[step][1] + series[step - 1][1]) / 2 - base)
             if book:
                 ranked = book.drivers(series[a][2], series[b][2])
                 note['rebuilt'] = sum(r['d'] for r in ranked)
@@ -330,15 +376,16 @@ def build(get, pages, wallet, now):
             tail_p = [(t, v - ref) for t, v in inside]
             if book and tail_p[-1][0] > tail_p[0][0]:
                 notes.append(tail_note(book, tail_p))
-        # plateau-and-ramp line: each recorded value is held until the hour before the next one; a stale last value
-        # isn't held, the tail takes over from it
+        # outside the filled gaps a plateau-and-ramp line: each recorded value is held until the hour before the next
+        # one; a stale last value isn't held, the tail takes over from it
         line = []
-        for (t, v, _), nxt in zip(series, series[1:] + [(last_t + HOUR, None, None)]):
+        for (t, v, _, filled), nxt in zip(series, series[1:] + [(last_t + HOUR, None, None, False)]):
             line.append((t, v - base))
-            if nxt[0] - HOUR > t and not (tail and nxt[1] is None):
+            if not filled and nxt[0] - HOUR > t and not (tail and nxt[1] is None):
                 line.append((nxt[0] - HOUR, v - base))
+        fills = [(max(ta, start), tb) for ta, (tb, _) in sorted(gaps.items()) if tb > start]
         out.append(dict(key=key, label=label, t0=start, t1=tail[-1][0] if tail else last_t, change=last_v - base,
-                        line=line, notes=notes, recorded=recorded, tail=tail_p, est=bool(tail and book)))
+                        line=line, notes=notes, recorded=recorded, tail=tail_p, est=bool(tail and book), fills=fills))
     return out
 
 
@@ -720,15 +767,19 @@ JS = r"""
     drawNotes(p);
   }
 
-  // Crosshair: snaps to the hour and reads the value the line holds there.
+  // Crosshair: snaps to the half hour (the hour past two days) and reads the line there.
   function point(e) {
     const { p, x, y, m, W, cross, dot } = geom, r = svg.getBoundingClientRect();
-    const px = (e.clientX - r.left) / r.width * W;
+    const px = (e.clientX - r.left) / r.width * W, snap = p.t1 - p.t0 <= 2.2 * 86400 ? 1800 : 3600;
     let t = p.t0 + (px - m.l) / (W - m.l - m.r) * (p.t1 - p.t0);
-    t = Math.min(Math.max(Math.round(t / 3600) * 3600, p.t0), p.t1);
+    t = Math.min(Math.max(Math.round(t / snap) * snap, p.t0), p.t1);
     const inTail = p.tail && t > p.tail[0][0], seq = inTail ? p.tail : p.line;
     let v = seq[0][1];
-    for (const q of seq) { if (q[0] <= t) v = q[1]; else break; }
+    for (let i = 1; i < seq.length && seq[i - 1][0] < t; i++) {  // straight between the line's points
+      const [ta, va] = seq[i - 1], [tb, vb] = seq[i];
+      v = tb <= t ? vb : va + (vb - va) * (t - ta) / (tb - ta);
+    }
+    const between = !inTail && (p.fills || []).some(([a, b]) => a < t && t < b);
     const cx = x(t), cy = y(v), c = parts(t);
     cross.setAttribute('x1', cx); cross.setAttribute('x2', cx);
     dot.setAttribute('cx', cx); dot.setAttribute('cy', cy);
@@ -736,6 +787,7 @@ JS = r"""
     h('span', 't', tip, `${c.wd} ${c.d} ${c.mon} ${c.hm}`);
     h('b', tone(v), tip, (inTail && p.est ? '≈ ' : '') + usd(v));
     if (inTail) h('span', 'held', tip, p.est ? 'estimated' : `no update since ${clock(p.recorded, p.t1)}`);
+    else if (between) h('span', 'held', tip, 'from prices, between updates');
     tip.style.left = Math.min(Math.max(cx, 70), W - 70) / W * r.width + 'px';
     tip.style.top = cy / svg.viewBox.baseVal.height * r.height + 'px';
     tip.hidden = false;
@@ -960,21 +1012,43 @@ JS = r"""
       if (book) { const atRec = book.total(recT); tail = times.map(t => [t, recV + book.total(t) - atRec]); }
       else tail = [[recT, recV], [now, recV]];
     }
+    const gaps = new Map();  // filled_gaps(): gap start -> [gap end, the line's value at t]
+    if (book) {
+      const memo = new Map(), total = t => { if (!memo.has(t)) memo.set(t, book.total(t)); return memo.get(t); };
+      for (let i = 0; i + 1 < snaps.length; i++) {
+        const [ta, va] = snaps[i], [tb, vb] = snaps[i + 1];
+        if (ta < now - cfg.fine) continue;
+        const b0 = total(ta), miss = vb - va - (total(tb) - b0), seen = [];
+        for (let t = ta; t <= tb; t += cfg.fillSteps[0]) seen.push(total(t));
+        if (Math.abs(miss) > Math.max(cfg.fillMiss[0], cfg.fillMiss[1] * (Math.max(...seen) - Math.min(...seen)))) continue;
+        gaps.set(ta, [tb, t => va + total(t) - b0 + miss * (t - ta) / (tb - ta)]);
+      }
+    }
     const jan1 = Date.UTC(parts(now).y, 0, 1) / 1000 - HOUR;  // midnight in Copenhagen, which is on CET in January
     const out = cfg.periods.map(([key, label, span]) => {
-      let start = key === 'YTD' ? jan1 : span == null ? firstT : lastT - span + HOUR, base;
-      if (start <= firstT) { start = firstT; base = 0; }  // the wallet is younger than the window: measured from zero
-      else { const x = points.find(x => x.timestamp >= start); start = x.timestamp; base = x.trade_pnl; }
-      const opening = snaps.filter(s => s[0] <= start).pop();
-      const series = [[start, opening[1], opening[0]], ...snaps.filter(([t]) => t > start).map(([t, v]) => [t, v, t])];
+      let start = key === 'YTD' ? jan1 : span == null ? firstT : lastT - span + HOUR;
+      if (start <= firstT) start = firstT;  // the wallet is younger than the window: measured from zero
+      else start = points.find(x => x.timestamp >= start).timestamp;
+      const fill = cfg.fillSteps.find(s => (lastT - start) / s <= cfg.fillPoints) ?? cfg.fillSteps[cfg.fillSteps.length - 1];
+      // [shown from, value, recorded at, filled to the next point]: the opening value, each recorded value, filled gaps
+      const inside = [snaps.filter(s => s[0] <= start).pop(), ...snaps.filter(([t]) => t > start)], series = [];
+      for (const [ta, va] of inside) {
+        const g = gaps.get(ta);
+        if (ta >= start) series.push([ta, va, ta, !!g]);
+        else if (g && start < g[0]) series.push([start, g[1](start), start, true]);
+        else series.push([start, va, ta, false]);
+        if (g) for (let t = ta - ta % fill + fill; t < g[0]; t += fill) if (t > start) series.push([t, g[1](t), t, true]);
+      }
+      const base = start === firstT ? 0 : series[0][1];
       const vals = series.map(s => s[1]), floor = cfg.moveMin * (Math.max(...vals) - Math.min(...vals));
       let notes = moves(series.map(s => s[0]), swings(vals, cfg.swing), lastT - start, cfg.quiet).flatMap(([a, b]) => {
         const d = series[b][1] - series[a][1];
         if (Math.abs(d) < floor) return [];
         let step = a + 1;  // pinned on the step that carries the swing past its halfway mark
         while (step < b && Math.abs(series[step][1] - series[a][1]) < Math.abs(d) / 2) step++;
+        const t0 = series[step - 1][3] ? series[step - 1][0] : Math.max(series[step - 1][0], series[step][0] - HOUR);
         const note = { t0: series[a][0], t1: series[b][0], d, drivers: [], rest: null,
-                       at: series[step][0] - HOUR / 2, v: (series[step][1] + series[step - 1][1]) / 2 - base };
+                       at: (t0 + series[step][0]) / 2, v: (series[step][1] + series[step - 1][1]) / 2 - base };
         if (book) {
           const ranked = book.drivers(series[a][2], series[b][2]), rebuilt = ranked.reduce((s, r) => s + r.d, 0);
           note.drivers = ranked.filter(r => r.d * d > 0 && Math.abs(r.d) >= cfg.driverMin * Math.abs(d)).slice(0, cfg.maxDrivers);
@@ -989,14 +1063,15 @@ JS = r"""
         tailP = inside.map(([t, v]) => [t, v - ref]);
         if (book && tailP[tailP.length - 1][0] > tailP[0][0]) notes.push(tailNote(book, tailP));
       }
-      const line = [];  // plateau-and-ramp: each recorded value is held until the hour before the next one, a stale last one not
-      series.forEach(([t, v], i) => {
+      const line = [];  // outside filled gaps plateau-and-ramp: each value held until the hour before the next, a stale last one not
+      series.forEach(([t, v, , filled], i) => {
         const nxt = i + 1 < series.length ? series[i + 1][0] : lastT + HOUR;
         line.push([t, v - base]);
-        if (nxt - HOUR > t && !(tail && i === series.length - 1)) line.push([nxt - HOUR, v - base]);
+        if (!filled && nxt - HOUR > t && !(tail && i === series.length - 1)) line.push([nxt - HOUR, v - base]);
       });
+      const fills = [...gaps].sort((x, y) => x[0] - y[0]).filter(([, [tb]]) => tb > start).map(([ta, [tb]]) => [Math.max(ta, start), tb]);
       return { key, label, t0: start, t1: tail ? tail[tail.length - 1][0] : lastT, recorded: recT, change: lastV - base,
-               line, notes, tail: tailP, est: !!(tail && book) };
+               line, notes, tail: tailP, est: !!(tail && book), fills };
     });
     return { periods: out, explained: !!book };
   }
@@ -1040,7 +1115,8 @@ def section(get, pages, wallet, now):
 def refresh_config(wallet):
     """What the menu's Refresh needs to redo build() in the browser: the same constants, rules and names."""
     return dict(wallet=wallet, periods=PERIODS, swing=SWING, quiet=QUIET, moveMin=MOVE_MIN, maxNotes=MAX_NOTES, maxDrivers=MAX_DRIVERS,
-                driverMin=DRIVER_MIN, stale=STALE, tailDrivers=TAIL_DRIVERS, workers=WORKERS, nameMax=NAME_MAX, dangling=sorted(DANGLING), deadline=DEADLINE.pattern,
+                driverMin=DRIVER_MIN, stale=STALE, tailDrivers=TAIL_DRIVERS, workers=WORKERS, fine=FINE, fillSteps=FILL_STEPS,
+                fillPoints=FILL_POINTS, fillMiss=FILL_MISS, nameMax=NAME_MAX, dangling=sorted(DANGLING), deadline=DEADLINE.pattern,
                 tighter=TIGHTER, preposition=PREPOSITION.pattern, labels=load_labels())
 
 
@@ -1056,7 +1132,7 @@ def render(periods, wallet):
             data.append(dict(key=p['key'], label=p['label'], same=whole['key']))  # the wallet is younger than this window
             continue
         data.append(dict(key=p['key'], label=p['label'], t0=p['t0'], t1=p['t1'], recorded=p['recorded'], change=round(p['change'], 2),
-                         line=[[t, round(v, 2)] for t, v in p['line']], est=p['est'],
+                         line=[[t, round(v, 2)] for t, v in p['line']], est=p['est'], fills=p['fills'],
                          tail=None if p['tail'] is None else [[t, round(v, 2)] for t, v in p['tail']],
                          notes=[dict(t0=n['t0'], t1=n['t1'], at=n['at'], v=round(n['v'], 2), d=round(n['d'], 2),
                                      rest=None if n['rest'] is None else round(n['rest'], 2), est=bool(n.get('est')),
