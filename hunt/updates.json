@@ -417,5 +417,11 @@
   "at": "2026-11-29T17:01",
   "fair": 0.996,
   "why": "Deep dive 29 Nov: a 50 bp+ cut on 28 Apr 2027 has ~0.4% (0.1-1.5%). The BoJ is hiking (1.25% after June and Sep 2026, Dec hike ~80%), core inflation is near 3%, the yen near 160 and the Fed is hiking, so only a crisis cuts. The YES side sits at 22/24c because six reward makers hold YES bought at 33-35c and keep quoting it; the NO bid may stay in the 70s for weeks. Settles 28 Apr 2027."
+ },
+ {
+  "id": "678416",
+  "at": "2026-11-30T09:29",
+  "fair": 0.3,
+  "why": "Deep dive 29 Nov, rechecked 30 Nov: fair ~30% (deep-dive model 44%, 16-74% by scenario) vs a 0.124 ask; the 2% set this morning ignored the opening. Spider-Man's $959.1M is final; Doomsday opens Fri 18 Dec and counts 18-31 Dec (TFA's calendar, Christmas on day 8). Polymarket prices a $400M+ opening at ~75c and the biggest 2026 opening at 88c; trackers say $370-424M, NRG $270M+ as a floor. A $405M opening needs 2.37x in 14 days: Christmas openers made 2.1-2.6x, fan-driven superhero openers 1.85-2.14x (23% at NWH legs, 43% at 2.33x). Risks: no IMAX (Dune 3), front-loading, the 4 Dec Spider-Man re-release folded into its row. Settles on BOM's calendar chart in early Jan."
  }
 ]
