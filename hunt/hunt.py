@@ -19,6 +19,8 @@ from the live site, so the cloud routine needs no git push. The repo copy hunt/s
     python3 hunt/hunt.py kpeek <K:ticker>     # a Kalshi market: rules, live prices, its Polymarket twin, its review
     python3 hunt/hunt.py kset <K:ticker> --fair F --twin same|wider|narrower|different --why W   # confirm a Kalshi review
     python3 hunt/hunt.py kset <K:ticker> --reject W                                             # ... or set it aside
+    python3 hunt/hunt.py pair <ticker> <Polymarket market id> --rel same|wider|narrower --why W  # a Kalshi position hedges a held one
+    python3 hunt/hunt.py pair <ticker> --drop                                                   # ... or forget that
     python3 hunt/hunt.py build                # write the brief's hunt section (hunt/work/section.html) and site/hunt/*.json
 
 Return = fair / ask - 1, held to resolution, plus Polymarket's 3.25% APR holding reward where the market pays it.
@@ -49,6 +51,14 @@ there is one; the reviewer prices them like the rest and says how the twin's rul
 least $1 whatever happens, for less than $1). The routine checks those with `kpeek` and confirms or rejects them with
 `kset`; `build` shows the Kalshi part (tab "Kalshi") at Kalshi's prices then. Kalshi picks are not in the book: the
 wallet is on Polymarket, so they carry no positions, smart money or history.
+
+Pairs you hold (since 3 Dec 2026): `scan` and `build` read the account's open Kalshi positions with a read-only API key
+(kalshi.credentials(): KALSHI_KEY_ID and KALSHI_PRIVATE_KEY, or ~/.config/kalshi/private-key.pem) and match each one to
+the held Polymarket position it hedges (st['pairs'], see sync_kalshi). A position whose twin and checked rules make the
+two legs pay at least $1 together is paired automatically (PAIR NEW); any other Kalshi position prints KALSHI UNPAIRED,
+for the routine to check and record with `pair`. A paired Polymarket position is judged as the pair (pair_econ,
+pair_advice): its Rec and hold-vs-sell figures compare what both legs sell for now with the $1 a pair is sure to pay,
+whatever the leg's own fair value says.
 Only the standard library is used.
 """
 import argparse, datetime, glob, gzip, html, json, os, re, shutil, sys, threading, time, urllib.error, urllib.parse, urllib.request
@@ -299,7 +309,10 @@ def advice(p):
     Expand and Keep are led by "Bigger edge" or "Smaller edge" when hold vs sell moved since the last run ("Smaller
     edge, keep"). A thin edge below fair is still a Keep: the bars a pick needs to enter the book don't apply to selling.
     Any other pick: "Edge gone" once its ask is at or above fair, else whether its edge (return to resolution) grew or
-    shrank since the last run. The page's Refresh button redoes this in JavaScript (REFRESH_JS)."""
+    shrank since the last run. The page's Refresh button redoes this in JavaScript (REFRESH_JS).
+    A position hedged on Kalshi gets the pair's call instead (pair_advice), whatever its own fair value says."""
+    if p.get('held') and p.get('pair'):
+        return pair_advice(p['pair'])
     if p.get('held'):
         if p.get('fair') is None:
             return None
@@ -414,7 +427,7 @@ def cmd_pull(a):
     if os.path.exists(UPDATES):  # each applies once: when it is newer than the pick's last review
         for u in read(UPDATES):
             for p in st['picks']:
-                if p['id'] == u['id'] and (p.get('reviewed') or '') < u['at']:
+                if 'fair' in u and p['id'] == u['id'] and (p.get('reviewed') or '') < u['at']:
                     p.update(fair=u['fair'], why=u['why'], reviewed=u['at'])
                     log_fair(p, 'update', u['at'])
                     print(f"applied update from {u['at']}: {p['name']} fair {u['fair']}")
@@ -432,6 +445,13 @@ def cmd_pull(a):
                     print(f"added from updates ({u['at']}): {p['name']} {p['side']} ask {p['ask']}, fair {u['fair']}")
                 except Exception as err:  # never let a queued add break the morning run
                     print(f"warning: could not add {u['id']} from updates.json: {err!r}")
+            # An entry with "pair" ({kalshi: ticker, rel}) records, once, that a Kalshi position hedges the held
+            # Polymarket market u['id'] (as `pair` does); st['pair_adds'] keeps a dropped pair from coming back.
+            x = u.get('pair')
+            if x and x['kalshi'] not in st.setdefault('pairs', {}) and x['kalshi'] not in st.setdefault('pair_adds', []):
+                st['pairs'][x['kalshi']] = dict(pid=u['id'], rel=x['rel'], why=u.get('why') or '', at=u['at'], auto=False)
+                st['pair_adds'].append(x['kalshi'])
+                print(f"pair from updates ({u['at']}): Kalshi {x['kalshi']} hedges Polymarket {u['id']} ({x['rel']})")
     try:  # the hourly deep dives' fair values, from the live site; never a reason for pull to fail
         apply_dives(st, (get(f'{DEEP_LIVE}?t={int(time.time())}', tries=3).get('dives') or {}).values())
     except Exception as err:
@@ -768,6 +788,10 @@ def cmd_scan(a):
         p['priced'] = NOW.strftime('%Y-%m-%d %H:%M')
     sync_positions(st)
     picks = st['picks']
+    try:  # the account's Kalshi positions and the pairs they make; never a reason for the scan to fail
+        sync_kalshi(st)
+    except Exception as e:
+        print(f'KALSHI ACCOUNT warning: pairs not synced ({e!r})')
     write(STATE, st)
 
     print(f'sweeping {len(TAGS)} tags ...', flush=True)
@@ -1284,6 +1308,170 @@ def cmd_kset(a):
     print(f"{kid} {'rejected: ' + a.reject if a.reject else 'checked'}{', twin ' + r['twin'] if r.get('twin') else ''}")
 
 
+# ---------------------------------------------------------------- pairs you hold
+
+PAIR_TOL = 0.01  # a held pair is unbalanced when its legs differ by 1+ contract and more than this share of the larger
+
+
+def pair_ok(kside, pside, rel):
+    """Whether a Kalshi side and the opposite Polymarket side pay at least $1 together, given how the Kalshi YES
+    compares with the Polymarket YES: the same cases, more (wider) or fewer (narrower)."""
+    return (((kside, pside) == ('NO', 'YES') and rel in ('same', 'narrower')) or
+            ((kside, pside) == ('YES', 'NO') and rel in ('same', 'wider')))
+
+
+def kalshi_market(ticker):
+    """The public facts a pair's rows need about its Kalshi market."""
+    m = kalshi.get(f"{kalshi.API}/markets/{urllib.parse.quote(ticker)}")['market']
+    ev = m.get('event_ticker') or ''
+    return dict(kname=m.get('title') or ticker, koption=m.get('yes_sub_title') or '', kend=kalshi._day(m.get('close_time')),
+                kstatus=m.get('status'), kresult=m.get('result') or '',
+                kurl=kalshi.url(ev.split('-')[0], ev) if ev else kalshi.WEB)
+
+
+def sync_kalshi(st, ladders=False):
+    """The account's open Kalshi positions into st['kpos'] (kalshi.portfolio, read-only key), each matched to the held
+    Polymarket position it hedges in st['pairs'] (Kalshi ticker -> pid, rel, why, at, and the Kalshi market's facts).
+
+    A new Kalshi position is paired automatically when the scan's twin for it is a held Polymarket market and the
+    review's rules relation (`twin`) makes the two held sides pay at least $1 together (pair_ok); otherwise it prints
+    KALSHI UNPAIRED for the routine to check and record with `pair`. Without a key, or when Kalshi doesn't answer, the
+    last read stands with its time. ladders (build): also fetch each paired Kalshi leg's bids, for its sell price."""
+    kp = st.setdefault('kpos', dict(at=None, positions={}))
+    try:
+        creds = kalshi.credentials()
+        if not creds:
+            print(f"KALSHI ACCOUNT no key (KALSHI_KEY_ID and KALSHI_PRIVATE_KEY); pairs as of {kp.get('at') or 'never'}")
+        else:
+            kp.update(at=at_now(), positions=kalshi.portfolio(creds))
+            print(f"KALSHI ACCOUNT {len(kp['positions'])} open positions, read {kp['at']}")
+    except Exception as e:
+        print(f"KALSHI ACCOUNT unavailable ({e!r}); pairs as of {kp.get('at') or 'never'}")
+    pairs = st.setdefault('pairs', {})
+    held = {p['id']: p for p in st['picks'] if p.get('held')}
+    K = st.get('kalshi') or {}
+    for t, k in kp['positions'].items():
+        if t in pairs:
+            continue
+        km = (K.get('markets') or {}).get('K:' + t) or {}
+        r = (st.get('reviews') or {}).get('K:' + t) or {}
+        p = held.get(km.get('twin'))
+        if p and not r.get('rejected') and pair_ok(k['side'], p['side'], r.get('twin')):
+            pairs[t] = dict(pid=p['id'], rel=r['twin'], why=r.get('why') or '', at=at_now(), auto=True)
+            print(f"PAIR NEW {t}: Kalshi {k['side']} {k['count']:,.0f} + Polymarket {p['side']} {p['held']['size']:,.0f} "
+                  f"({p['name']}), rules {r['twin']}{' (checked)' if r.get('checked') else ' (reviewer only: check them)'}")
+        else:
+            print(f"KALSHI UNPAIRED {t}: {k['side']} {k['count']:,.0f} contracts and no held Polymarket leg known to hedge "
+                  f"them; check with `kpeek {t}`, then `pair {t} <Polymarket market id> --rel ... --why ...`")
+    for t, x in list(pairs.items()):
+        k, p = kp['positions'].get(t), held.get(x['pid'])
+        if not k and not p:
+            del pairs[t]
+            print(f'PAIR CLOSED {t}: neither leg is held any more')
+            continue
+        if not k or not p:
+            print(f"PAIR BROKEN {t}: only the {'Polymarket' if p else 'Kalshi'} leg is still held")
+            continue
+        if not pair_ok(k['side'], p['side'], x['rel']):
+            print(f"PAIR WRONG WAY {t}: Kalshi {k['side']} + Polymarket {p['side']} don't pay $1 together when the Kalshi "
+                  f"YES is {x['rel']}")
+        try:
+            x.update(kalshi_market(t))
+            if ladders:
+                x.update(kbids=kalshi.sell_ladder(t, k['side']), kat=at_now())
+        except Exception as e:
+            print(f'pair {t}: Kalshi market data unavailable ({e!r}); keeping the last')
+
+
+def pair_econ(st, p):
+    """A held Polymarket position as one leg of a pair, or None if it isn't one. The pair's cost (both legs with their
+    fees, for the matched count n), what it is sure to pay (n dollars, at the later end), and what both legs sell for
+    now: the Kalshi leg into its bids less Kalshi's taker fee, this leg into its bids (both by sell_fill), so `tot` is
+    what holding on still earns over selling both. Unbalanced when the legs' sizes differ (PAIR_TOL). Polymarket's
+    position cost has no fee in it, so its taker fee is added at the market's rate (a maker fill paid none)."""
+    if not p.get('held'):
+        return None
+    t = next((t for t, x in (st.get('pairs') or {}).items() if x['pid'] == p['id']), None)
+    k = ((st.get('kpos') or {}).get('positions') or {}).get(t) if t else None
+    d = p['held']
+    if not k or not d.get('size'):
+        return None
+    x = st['pairs'][t]
+    n = min(k['count'], d['size'])
+    pfee = (p.get('fee') or 0) * d['avg'] * (1 - d['avg']) * d['size']  # Polymarket's cost leaves its taker fee out
+    cost = (k['cost'] + k['fees']) * n / k['count'] + (d['cost'] + pfee) * n / d['size']
+    end = max(x.get('kend') or p['end'], p['end'])
+    days = max((datetime.date.fromisoformat(end) - TODAY).days, 1)
+    mult = (((st.get('kalshi') or {}).get('markets') or {}).get('K:' + t) or {}).get('mult', 1)
+    ks, kc = sell_fill([tuple(b) for b in x.get('kbids') or []], n)
+    ps, pc = sell_fill(p.get('bids') or ([(p['bid'], n)] if p.get('bid') else []), n)
+    ksell = kc / ks - kalshi.fee(kc / ks, mult) if ks else None
+    psell = pc / ps if ps else None
+    sell = ksell + psell if ksell is not None and psell is not None else None
+    e = dict(ticker=t, rel=x['rel'], kside=k['side'], pside=p['side'], kcount=k['count'], pcount=d['size'], n=n,
+             kavg=k['cost'] / k['count'], kfees=k['fees'], cost=cost, locked=n - cost, locked_tot=n / cost - 1, end=end,
+             days=days, ksell=ksell, psell=psell, sell=sell, sold=min(ks, ps), kname=x.get('kname') or t,
+             koption=x.get('koption') or '', kurl=x.get('kurl') or kalshi.WEB, why=x.get('why') or '',
+             at=(st.get('kpos') or {}).get('at'), kat=x.get('kat'),
+             unbalanced=abs(k['count'] - d['size']) >= max(1, PAIR_TOL * max(k['count'], d['size'])))
+    if sell:
+        e.update(tot=1 / sell - 1, ann=per_year(1 / sell - 1, days), edge=e['sold'] * (1 - sell), value=e['sold'] * sell)
+    return e
+
+
+def pair_advice(e):
+    """The Rec column for a pair (REFRESH_JS's pairCall is the same): Pair unbalanced when the legs differ in size;
+    Pair converged, unwind when holding on earns nothing over selling both legs now, or under PAIR_ANN a year; else
+    Pair, hold, with what is left to earn (or what the pair locked in, without bids to sell into)."""
+    if e['unbalanced']:
+        return 'Pair unbalanced', 'down', f"{e['kcount']:,.0f} on Kalshi, {e['pcount']:,.0f} here"
+    if not e['sell']:
+        return 'Pair, hold', 'ink', f"{e['locked_tot'] * 100:+.1f}% locked"
+    if e['tot'] <= 0 or e['ann'] < PAIR_ANN:
+        return 'Pair converged, unwind', 'warn', f"{e['tot'] * 100:+.1f}% left"
+    return 'Pair, hold', 'ink', f"{e['tot'] * 100:+.1f}% left"
+
+
+def pair_story(e):
+    """The pair in words, for the line under its position."""
+    wide = {'narrower': "Polymarket's wider YES comes true and Kalshi's doesn't",
+            'wider': "Kalshi's wider YES comes true and Polymarket's doesn't"}.get(e['rel'])
+    end = datetime.date.fromisoformat(e['end'])
+    out = (f"Pair: hedged with {e['kcount']:,.0f} Kalshi {e['kside']} on “{e['kname']}” at an average {e['kavg']:.3f} "
+           f"plus ${e['kfees']:,.2f} in fees ({REL_TEXT.get(e['rel'], e['rel'])}). The {e['n']:,.0f} matched pairs cost "
+           f"${e['cost']:,.2f} and pay at least ${e['n']:,.0f} by {end.day} {end:%b %Y} "
+           f"({e['locked_tot'] * 100:+.1f}% locked in)" + (f", $2 a pair if {wide}" if wide else '') + '.')
+    if e['sell']:
+        out += (f" Both legs sell for {e['sell']:.3f} a pair now (Kalshi {e['kside']} {e['ksell']:.3f} after its fee, "
+                f"here {e['psell']:.3f}).")
+    return out + f" Kalshi positions as of {str(e['at'] or 'never').replace('T', ' ')}."
+
+
+def cmd_pair(a):
+    """Record that a Kalshi position hedges a held Polymarket position, or --drop the record. `build` then shows and
+    judges the two legs as one pair. --rel: how the Kalshi YES compares with the Polymarket YES."""
+    st = load()
+    t = a.ticker.upper().removeprefix('K:')
+    pairs = st.setdefault('pairs', {})
+    if a.drop:
+        if pairs.pop(t, None) is None:
+            sys.exit(f'{t} is not a recorded pair')
+        st.setdefault('pair_adds', []).append(t)
+        write(STATE, st)
+        print(f'{t}: pair record dropped')
+        return
+    if not (a.pid and a.rel and a.why):
+        sys.exit('pair needs <Polymarket market id> --rel same|wider|narrower --why ...')
+    p = next((p for p in st['picks'] if p['id'] == a.pid), None)
+    k = ((st.get('kpos') or {}).get('positions') or {}).get(t)
+    if p and k and not pair_ok(k['side'], p['side'], a.rel):
+        sys.exit(f"Kalshi {k['side']} + Polymarket {p['side']} don't pay $1 together when the Kalshi YES is {a.rel}")
+    pairs[t] = dict(pid=a.pid, rel=a.rel, why=a.why, at=at_now(), auto=False)
+    write(STATE, st)
+    print(f"{t}: pairs with Polymarket {a.pid} ({a.rel})" + ('' if p and p.get('held') else '; that market is not held yet')
+          + ('' if k else '; no Kalshi position read for it yet'))
+
+
 # ---------------------------------------------------------------- smart money
 
 _lock, _last = threading.Lock(), [0.0]
@@ -1446,6 +1634,15 @@ def cmd_build(a):
     main = [r for r in rows if r[1]['ann'] >= MAIN_ANN]
     extra = [r for r in rows if r[1]['ann'] < MAIN_ANN]
     noask = [p for p in keep if not econ(p) and not p.get('held')]
+    try:  # the account's Kalshi positions and their pairs; never a reason for the build to fail
+        sync_kalshi(st, ladders=True)
+    except Exception as e:
+        print(f'KALSHI ACCOUNT warning: pairs not synced ({e!r})')
+    for p in keep:
+        p.pop('pair', None)
+        e = pair_econ(st, p)
+        if e:
+            p['pair'] = e
     held = [(p, hold_econ(p)) for p in keep if p.get('held')]
     held.sort(key=lambda r: -held_value(r[0]))  # largest first, as the Positions table opens (SORT_JS redoes it from the cells)
     st['built'] = NOW.isoformat(timespec='seconds')
@@ -1476,11 +1673,18 @@ def cmd_build(a):
                    resolved=[resolved_summary(p) for p in st['resolved']],
                    notes=st['notes'],
                    positions={p['token']: dict(fair=p['fair'], bid=p.get('bid'), tot=round(h['tot'], 4) if h else None,
-                                               edge=round(h['edge'], 2) if h else None, hold=bool(p.get('hold')))
+                                               edge=round(h['edge'], 2) if h else None, hold=bool(p.get('hold')),
+                                               pair=p['pair']['ticker'] if p.get('pair') else None)
                               for p, h in held},
-                   held=len(held), held_above=[p['name'] for p, h in held if h and h['tot'] < 0],
-                   held_unvalued=sum(1 for p, _ in held if p.get('fair') is None),
-                   held_edge=round(sum(h['edge'] for _, h in held if h), 2),
+                   held=len(held), held_above=[p['name'] for p, h in held if h and h['tot'] < 0 and not p.get('pair')],
+                   held_unvalued=sum(1 for p, _ in held if p.get('fair') is None and not p.get('pair')),
+                   held_edge=round(sum(h['edge'] for p, h in held if h and not p.get('pair')), 2),
+                   pairs=[dict(name=p['name'], kalshi=p['pair']['ticker'], kside=p['pair']['kside'], pside=p['side'],
+                               n=p['pair']['n'], cost=round(p['pair']['cost'], 2), locked=round(p['pair']['locked'], 2),
+                               sell=p['pair']['sell'] and round(p['pair']['sell'], 4),
+                               left=p['pair'].get('tot') and round(p['pair']['tot'], 4), rec=pair_advice(p['pair'])[0],
+                               end=p['pair']['end']) for p, _ in held if p.get('pair')],
+                   kalshi_account=(st.get('kpos') or {}).get('at'),
                    review=st['review'] if (st.get('review') or {}).get('day') == str(TODAY) else None,
                    kalshi=dict(at=kl['at'], swept=kl['swept'], reviewed=kl['reviewed'], picks=len(kl['picks']),
                                pairs=len(kl['pairs']), cheaper=len(kl['cheaper']),
@@ -1500,6 +1704,13 @@ def cmd_build(a):
     print(f"positions: {len(held)} held, {len(summary['held_above'])} with the bid above fair, "
           f"{summary['held_unvalued']} without a fair value, hold-vs-sell edge ${summary['held_edge']:+,.0f}")
     for p, h in held:
+        if p.get('pair'):
+            e = p['pair']
+            print(f"  pair {e['n']:>8,.0f} Kalshi {e['kside']} + {p['side']} here: cost {e['cost']:,.2f}, pays {e['n']:,.0f} "
+                  f"by {e['end']} ({e['locked_tot'] * 100:+.1f}% locked), sells {px(e['sell'])} a pair now, "
+                  f"{'%+.1f%% left' % (e['tot'] * 100) if e.get('tot') is not None else 'no bids'} "
+                  f"{pair_advice(e)[0]}  {p['name']}")
+            continue
         fair = f"{p['fair']:.3f}" if p.get('fair') is not None else '–'
         hvs = f"{h['tot'] * 100:+.1f}% ({h['ann'] * 100:+,.0f}%/yr)" if h else '–'
         rec = (advice(p) or ('–',))[0]
@@ -1739,11 +1950,18 @@ def smart_cell(p):
 
 def live_attrs(p):
     """What the page's Refresh button needs to redo a row's math at live prices: the built bid and ask too,
-    which its "was" lines and the Rec column compare against."""
+    which its "was" lines and the Rec column compare against. A paired position also carries its pair (data-pair):
+    the Kalshi leg as built (Kalshi's API refuses browser requests), for REFRESH_JS's pairNow."""
     fair = '' if p.get('fair') is None else p['fair']
     nz = lambda x: '' if x is None else x
+    pair = ''
+    if p.get('held') and p.get('pair'):
+        e = p['pair']
+        pair = esc(json.dumps(dict(kc=e['kcount'], ks=e['ksell'] and round(e['ksell'], 6), cpp=round(e['cost'] / e['n'], 6),
+                                   lt=round(e['locked_tot'], 6), end=e['end'])))
+        pair = f' data-pair="{pair}"'
     return (f'data-token="{esc(p["token"])}" data-fair="{fair}" data-end="{esc(p["end"])}" data-hold="{1 if p.get("hold") else 0}" '
-            f'data-held="{1 if p.get("held") else 0}" data-bid="{nz(p.get("bid"))}" data-ask="{nz(p.get("ask"))}"')
+            f'data-held="{1 if p.get("held") else 0}" data-bid="{nz(p.get("bid"))}" data-ask="{nz(p.get("ask"))}"{pair}')
 
 
 def other_quote(name, x):
@@ -1823,6 +2041,11 @@ def held_row_html(i, p, h):
         badges += '<span class="new">Hunt pick</span>'
     if p.get('tag'):
         badges += f'<span class="tag">{esc(p["tag"])}</span>'
+    pr = p.get('pair')
+    if pr:
+        badges += (f'<a class="tag pair" href="{esc(pr["kurl"])}" title="Hedged on Kalshi: {pr["kcount"]:,.0f} {pr["kside"]} '
+                   f'contracts at an average {pr["kavg"]:.3f}. Rec and the hold-vs-sell figures are the pair\'s.">'
+                   f'Pair: Kalshi {pr["kside"]} {pr["kcount"]:,.0f} @ {fv(pr["kavg"])}</a>')
     prev = p.get('prev_bid')
     move = ''
     if p.get('bid') and prev is not None and abs(p['bid'] - prev) >= 0.005:  # a higher bid is good news for a holder
@@ -1831,11 +2054,21 @@ def held_row_html(i, p, h):
     if h and (p['bid'] - h['sell'] >= 0.005 or h['sold'] < d['size'] - 0.5):  # half a cent under the bid, or shares left
         short = d['size'] - h['sold']
         sells = f'<div class="sub">sells at {px(h["sell"])}</div>' + (f'<div class="sub down">{short:,.0f} sh find no bid</div>' if short >= 0.5 else '')
-    if p.get('fair') is None:
+    if pr:
+        fair = '<b>Pair</b><div class="sub">hedged on Kalshi</div>'
+    elif p.get('fair') is None:
         fair = '<span class="faint">–</span><div class="sub">not valued yet</div>'
     else:
         fair = f'<b>{fv(p["fair"])}</b>{fair_was(p)}'
-    if h:
+    if pr:  # the pair's figures: both legs sold now against the $1 a pair is sure to pay
+        h = pr.get('tot') is not None and dict(tot=pr['tot'], ann=pr['ann'], edge=pr['edge'], value=pr['value'], bonus=0,
+                                                sell=pr['psell'], sold=pr['sold'])
+    if pr and h:
+        tone = 'down' if h['tot'] < 0 else 'flat' if h['tot'] < 0.02 else 'up'
+        hvs = f'<b class="{tone}">{h["tot"] * 100:+.1f}%</b><div class="sub">the pair</div>'
+        per_yr = f'<b class="{tone}">{pct(h["ann"])}</b>'
+        edge = f'<b class="{tone}">{"+" if h["edge"] >= 0 else "−"}${abs(h["edge"]):,.0f}</b><div class="sub">on ${h["value"]:,.0f}</div>'
+    elif h:
         tone = 'down' if h['tot'] < 0 else 'flat' if h['tot'] < 0.02 else 'up'
         bonus = f'<div class="sub gold">incl. +{h["bonus"] * 100:.1f}% reward</div>' if p.get('hold') else ''
         hvs = f'<b class="{tone}">{h["tot"] * 100:+.1f}%</b>{bonus}'
@@ -1844,6 +2077,8 @@ def held_row_html(i, p, h):
     else:
         hvs = per_yr = edge = '<span class="faint">–</span>'
     why = f'<p class="why">{esc(p["why"])}</p>' if p.get('why') else ''
+    if pr:
+        why = f'<p class="why">{esc(pair_story(pr))}</p>' + why
     # each sortable cell's value for SORT_JS (empty sorts last); REFRESH_JS rewrites them with the cells
     a = advice(p)
     sv = lambda x: '' if x is None else round(x, 6)
@@ -1957,11 +2192,46 @@ def rec_filter_html(ranks):
     return (f'<div class="rec-filter" id="hunt-rec-filter" role="group" aria-label="Show positions by Rec"><span class="k">Show</span>'
             f'{chips}</div>')
 
-def kalshi_html(kl):
-    """The hunt's Kalshi part (kalshi_now()): cross-venue pairs, Kalshi picks, and book picks cheaper on Kalshi.
-    Its rows carry no data-token, so the page's Refresh (Polymarket's books) leaves them as built."""
+def mine_html(mine):
+    """The pairs you hold (pair_econ), whole: both legs, what they cost, what they are sure to pay and what both sell
+    for now. Built once; Refresh leaves it (the Positions table's paired rows redo the Polymarket leg)."""
+    rows = []
+    for i, (p, e) in enumerate(mine, 1):
+        a = pair_advice(e)
+        end = datetime.date.fromisoformat(e['end'])
+        left = (f'<b>{e["tot"] * 100:+.1f}%</b><div class="sub">{pct(e["ann"])}/yr</div>' if e.get('tot') is not None
+                else '<span class="faint">–</span>')
+        rows.append(f'''<tr>
+  <td class="n">{i}</td>
+  <td class="mkt"><a href="{esc(e['kurl'])}">{esc(e['kname'])}</a> <span class="faint">on Kalshi</span><br>
+    <a href="{esc(p['url'])}">{esc(p['name'])}</a> <span class="faint">on Polymarket</span>
+    <div class="meta"><span class="tag">{esc(REL_TEXT.get(e['rel'], e['rel']))}</span></div></td>
+  <td class="num" data-k="Kalshi leg"><b>{e['kside']} {e['kcount']:,.0f}</b><div class="sub">@ {e['kavg']:.3f} + ${e['kfees']:,.2f} fees</div></td>
+  <td class="num" data-k="Polymarket leg"><b>{p['side']} {e['pcount']:,.0f}</b><div class="sub">@ {p['held']['avg']:.3f}</div></td>
+  <td class="num" data-k="Cost"><b>${e['cost']:,.2f}</b><div class="sub">{e['cost'] / e['n']:.3f} a pair</div></td>
+  <td class="num" data-k="Pays at least"><b>${e['n']:,.0f}</b><div class="sub">by {end.day} {end:%b}</div></td>
+  <td class="num" data-k="Locked"><b class="{'up' if e['locked'] >= 0 else 'down'}">{"+" if e['locked'] >= 0 else "−"}${abs(e['locked']):,.2f}</b><div class="sub">{e['locked_tot'] * 100:+.1f}%</div></td>
+  <td class="num" data-k="Sell now"><b>{px(e['sell'])}</b><div class="sub">a pair</div></td>
+  <td class="num" data-k="Left">{left}</td>
+  <td class="rec" data-k="Rec"><b class="{a[1]}">{a[0]}</b><div class="sub">{esc(a[2])}</div></td>
+</tr>''')
+    at = str(mine[0][1]['at'] or 'never').replace('T', ' ') if mine else ''
+    return (f'<h4>Your pairs</h4><p class="note">Read from your Kalshi account (read-only key) at {esc(at)}. A pair pays '
+            'at least $1 whatever happens; <b>Locked</b> is that against what both legs cost with their fees; <b>Sell now</b> '
+            'is what both legs fetch at the bids (Kalshi\'s leg less its fee), and <b>Left</b> what holding on still earns '
+            'over that.</p><div class="table-box"><table class="hunt"><thead><tr><th class="n">#</th><th class="mkt">Pair</th>'
+            '<th>Kalshi leg</th><th>Polymarket leg</th><th>Cost</th><th>Pays at least</th><th>Locked</th><th>Sell now</th>'
+            f'<th>Left</th><th class="rec">Rec</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
+def kalshi_html(kl, mine=()):
+    """The hunt's Kalshi part (kalshi_now()): your own pairs (mine_html), cross-venue pairs, Kalshi picks, and book
+    picks cheaper on Kalshi. Its rows carry no data-token, so the page's Refresh (Polymarket's books) leaves them as
+    built. Without Kalshi data (kl None) it shows only your pairs, if any."""
     if not kl:
-        return ''
+        return (f'<section id="hunt-kalshi" class="kalshi"><h3>Kalshi: {len(mine)} pair{"s" if len(mine) != 1 else ""} '
+                f'you hold</h3>{mine_html(mine)}</section>' if mine else '')
+    held_t = {e['ticker'] for _, e in mine}
     sw = kl['swept']
     tone = lambda a: 'r3' if a >= 1 else 'r2' if a >= 0.5 else 'r1' if a >= MAIN_ANN else 'r0'
     def badge(x):
@@ -1978,7 +2248,7 @@ def kalshi_html(kl):
   <td class="n">{i}</td>
   <td class="mkt"><a href="{esc(x['url'])}">{esc(x['name'])}</a> <span class="faint">on Kalshi</span><br>
     <a href="{esc(x['purl'])}">{esc(x['pq'])}</a> <span class="faint">on Polymarket</span>
-    <div class="meta"><span class="tag">{esc(REL_TEXT[x['rel']])}</span>{badge(x)}</div><p class="why">{esc(how)}</p></td>
+    <div class="meta"><span class="tag">{esc(REL_TEXT[x['rel']])}</span>{badge(x)}{'<span class="held">Held</span>' if x['id'][2:] in held_t else ''}</div><p class="why">{esc(how)}</p></td>
   <td class="num" data-k="Kalshi leg"><b>{x['kside']} {px(x['kask'])}</b><div class="sub">{x['kcost']:.3f} with fee</div></td>
   <td class="num" data-k="Polymarket leg"><b>{x['pside']} {px(x['pask'])}</b><div class="sub">{x['pcost']:.3f} with fee</div></td>
   <td class="num" data-k="Cost"><b>{x['cost']:.3f}</b></td>
@@ -2030,8 +2300,10 @@ def kalshi_html(kl):
             f'{"; Kalshi pays no 3.25% APR reward" if x["hold"] else ""}.</div></li>' for x in kl['cheaper']) + '</ul>')
     n = lambda k, word: f'{k} {word}{"s" if k != 1 else ""}'
     return (f'<section id="hunt-kalshi" class="kalshi"><h3>Kalshi: {n(len(kl["picks"]), "pick")}, '
-            f'{n(len(kl["pairs"]), "cross-venue pair")}</h3><p class="note">Kalshi is a US exchange regulated by the CFTC, with its own markets and order books. '
-            'The wallet is on Polymarket, so nothing here is held, and Kalshi publishes no holders for a smart-money check. '
+            f'{n(len(kl["pairs"]), "cross-venue pair")}{f", {len(mine)} held" if mine else ""}</h3>'
+            '<p class="note">Kalshi is a US exchange regulated by the CFTC, with its own markets and order books. '
+            'The routine buys nothing; your own pairs are read from your Kalshi account with a read-only key and listed '
+            'first. Kalshi publishes no holders for a smart-money check. '
             f'Today\'s sweep kept {sw.get("candidates", 0):,} Kalshi markets (from {sw.get("events", 0):,} open events); '
             f'{sw.get("twins", 0)} have a Polymarket twin asking the same thing. The daily review prices them and compares '
             'each twin\'s rules. <b>Cost</b> includes Kalshi\'s taker fee (7% × price × (1 − price) a contract) and, on a '
@@ -2039,7 +2311,7 @@ def kalshi_html(kl):
             'pay at least $1 whatever happens, as long as both rule texts resolve as read. <b>Reviewer only</b>: a research '
             'subagent\'s value the routine hasn\'t checked yet. '
             f'Prices at {esc(str(kl["at"]).replace("T", " "))}; Refresh doesn\'t update this part.</p>'
-            f'<h4>Cross-venue pairs</h4>{pairs}<h4>Kalshi picks (at least {MAIN_ANN * 100:.0f}% a year after the fee)</h4>'
+            f'{mine_html(mine) if mine else ""}<h4>Cross-venue pairs</h4>{pairs}<h4>Kalshi picks (at least {MAIN_ANN * 100:.0f}% a year after the fee)</h4>'
             f'{picks}{cheaper}</section>')
 
 
@@ -2070,12 +2342,14 @@ def render(st, main, extra, noask, held, kl=None):
     if st['resolved']:
         tabs.append(('Resolved', 'hunt-resolved', len(st['resolved'])))
     tabs.append(('Picks', 'hunt-main', len(main)))
-    if kl:
-        tabs.append(('Kalshi', 'hunt-kalshi', len(kl['picks']) + len(kl['pairs'])))
+    mine = [(p, p['pair']) for p, _ in held if p.get('pair')]
+    if kl or mine:
+        tabs.append(('Kalshi', 'hunt-kalshi', (len(kl['picks']) + len(kl['pairs']) if kl else 0) + len(mine)))
     if noask:
         tabs.append(('No sellers', 'hunt-noask', len(noask)))
     button = (f'<button type="button" class="refresh" id="hunt-refresh" data-apr="{HOLD_APR}" data-sell-depth="{SELL_DEPTH}" data-min-days="{ANN_MIN_DAYS}" '
         f'data-main="{MAIN_ANN}" data-min-edge="{MIN_EDGE}" data-built="{NOW:%H:%M}" data-built-ts="{int(NOW.timestamp())}" '
+        f'data-pair-ann="{PAIR_ANN}" data-pair-tol="{PAIR_TOL}" '
         f'data-wallet="{WALLET}" '
         f'title="Fetch the current order books, your positions and your P/L from Polymarket: redo the bids, asks, returns and '
         f'recommendations at those prices and redraw the Profit/Loss chart. Fair values and the ranking stay as built.">'
@@ -2095,8 +2369,8 @@ def render(st, main, extra, noask, held, kl=None):
                           f'<li {live_attrs(p)}><a href="{esc(p["url"])}">{esc(p["name"])}</a> <span class="faint">{p["side"]}, fair '
                           f'{p["fair"]:.2f}{(", bid " + px(p.get("bid"))) if p.get("bid") else ""}</span><span class="live"></span></li>'
                           for p in noask) + '</ul></section>')
-    above = sum(1 for _, h in held if h and h['tot'] < 0)
-    unvalued = sum(1 for p, _ in held if p.get('fair') is None)
+    above = sum(1 for p, h in held if h and h['tot'] < 0 and not p.get('pair'))
+    unvalued = sum(1 for p, _ in held if p.get('fair') is None and not p.get('pair'))
     held_html = ''
     if held:
         held_html = (f'<section id="hunt-positions"><h3>Your open positions: {len(held)}</h3><p class="note">Everything the '
@@ -2116,7 +2390,13 @@ def render(st, main, extra, noask, held, kl=None):
                      'bigger or smaller since the last run. Sorted by Value, largest first; click Rec, Shares, Value, Hold vs '
                      'sell, Per yr, $ edge, Smart $ or 24h to sort by it, and again to reverse. The chips above the table '
                      'show only the Rec calls you pick (several at once if you like); All shows every position again. Refresh '
-                     'redoes Shares, Bid, Rec and the hold-vs-sell figures; Value and 24h stay as built.'
+                     'redoes Shares, Bid, Rec and the hold-vs-sell figures; Value and 24h stay as built. '
+                     '<b>Pair</b>: a position hedged on Kalshi is judged as the pair. Its Rec and hold-vs-sell figures compare '
+                     'what both legs sell for now (Kalshi\'s leg less its fee) with the $1 a pair is sure to pay: '
+                     f'<b>Pair, hold</b> while that still earns {PAIR_ANN * 100:.0f}% a year or more, <b>Pair converged, unwind</b> '
+                     'below it, and <b>Pair unbalanced</b> when the two legs differ in size. Value, 24h and P/L count only '
+                     'the Polymarket leg; the Kalshi tab lists the whole pair. After a Refresh the Kalshi leg keeps its '
+                     'built price.'
                      f'{f" {unvalued} not valued yet." if unvalued else ""}</p>{held_table_html(held)}</section>')
     main_html = table_html(main) if main else f'<p class="note">Nothing clears {MAIN_ANN * 100:.0f}% a year today.</p>'
     rest = len(main) - len(fresh)
@@ -2429,7 +2709,7 @@ def render(st, main, extra, noask, held, kl=None):
   {resolved_html}
   <section id="hunt-main"><h3>{main_h2}</h3>{main_html}</section>
   {extra_html}
-  {kalshi_html(kl)}
+  {kalshi_html(kl, mine)}
   {noask_html}
   {dropped}
   <footer>
@@ -2579,8 +2859,27 @@ REFRESH_JS = r"""
       : '<span class="faint">–</span>');
     setV(cell(tr, 'Rec'), call ? REC_RANK[call[1]] : null);
   };
+  // A position hedged on Kalshi (data-pair; pair_econ() in hunt.py): its Rec and hold-vs-sell figures are the pair's,
+  // both legs sold now against the $1 a pair is sure to pay. The Kalshi leg keeps the build's sell price (Kalshi's API
+  // refuses browser requests); this leg sells into the live bids. pairCall is pair_advice().
+  const PAIR_ANN = +btn.dataset.pairAnn, PAIR_TOL = +btn.dataset.pairTol;
+  const pairNow = (tr, b) => {
+    const x = JSON.parse(tr.dataset.pair), size = +tr.dataset.size, n = Math.min(x.kc, size);
+    const unb = Math.abs(x.kc - size) >= Math.max(1, PAIR_TOL * Math.max(x.kc, size));
+    const s = n > 0 ? sellAt(b, n) : null, sell = s && x.ks != null ? x.ks + s.price : null;
+    const tot = sell ? 1 / sell - 1 : null, ann = sell ? perYear(tot, span(x.end)[0]) : null;
+    return { x, size, unb, sell, tot, ann, sold: s ? s.sold : 0 };
+  };
+  const pairCall = q => {
+    const n = v => Math.round(v).toLocaleString('en-US');
+    if (q.unb) return ['Pair unbalanced', 'down', `${n(q.x.kc)} on Kalshi, ${n(q.size)} here`];
+    if (!q.sell) return ['Pair, hold', 'ink', `${pct1(q.x.lt)} locked`];
+    if (q.tot <= 0 || q.ann < PAIR_ANN) return ['Pair converged, unwind', 'warn', `${pct1(q.tot)} left`];
+    return ['Pair, hold', 'ink', `${pct1(q.tot)} left`];
+  };
   const rec = (tr, b) => {
     const d = tr.dataset, fair = +d.fair, hold = d.hold === '1';
+    if (d.pair && d.held === '1') return putRec(tr, pairCall(pairNow(tr, b)));
     if (d.fair === '') return putRec(tr, null);
     if (d.held === '1') {
       const s = sellAt(b, +d.size);  // a pick row has no data-size: it sells at its best bid
@@ -2614,6 +2913,19 @@ REFRESH_JS = r"""
     }
     rec(tr, b);
     const dash = '<span class="faint">–</span>';
+    if (tr.dataset.pair) {  // the pair's figures, as held_row_html() writes them
+      const q = pairNow(tr, b);
+      if (!q.sell) {
+        ['Hold vs sell', 'Per yr', '$ edge'].forEach(k => { put(cell(tr, k), dash); setV(cell(tr, k), null); });
+        return;
+      }
+      const tone = q.tot < 0 ? 'down' : q.tot < 0.02 ? 'flat' : 'up', edge = q.sold * (1 - q.sell);
+      put(cell(tr, 'Hold vs sell'), `<b class="${tone}">${q.tot < 0 ? '-' : '+'}${Math.abs(q.tot * 100).toFixed(1)}%</b><div class="sub">the pair</div>`);
+      put(cell(tr, 'Per yr'), `<b class="${tone}">${pct(q.ann)}</b>`);
+      put(cell(tr, '$ edge'), `<b class="${tone}">${edge >= 0 ? '+' : '−'}${usd(edge)}</b><div class="sub">on ${usd(q.sold * q.sell)}</div>`);
+      setV(cell(tr, 'Hold vs sell'), q.tot); setV(cell(tr, 'Per yr'), q.ann); setV(cell(tr, '$ edge'), edge);
+      return;
+    }
     if (tr.dataset.fair === '' || !s) {
       ['Hold vs sell', 'Per yr', '$ edge'].forEach(k => { put(cell(tr, k), dash); setV(cell(tr, k), null); });
       return;
@@ -2985,6 +3297,9 @@ def main():
     s = sub.add_parser('kpeek'); s.add_argument('ticker'); s.set_defaults(f=cmd_kpeek)
     s = sub.add_parser('kset'); s.add_argument('ticker'); s.add_argument('--fair', type=float); s.add_argument('--why')
     s.add_argument('--twin', choices=TWIN_RELS); s.add_argument('--reject'); s.set_defaults(f=cmd_kset)
+    s = sub.add_parser('pair'); s.add_argument('ticker'); s.add_argument('pid', nargs='?')
+    s.add_argument('--rel', choices=('same', 'wider', 'narrower')); s.add_argument('--why'); s.add_argument('--drop', action='store_true')
+    s.set_defaults(f=cmd_pair)
     sub.add_parser('build').set_defaults(f=cmd_build)
     a = ap.parse_args()
     for k in ('fair',):
