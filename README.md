@@ -158,6 +158,7 @@ whatever their rate (slower ones included, sorted by rate among themselves) and 
     python3 hunt/hunt.py ingest   # full review: read the research subagents' fair values, print MISSING/FLAG/BOOK DIFF
     python3 hunt/hunt.py smart    # smart-money share (top-20 holders scored by leaderboard PnL)
     python3 hunt/hunt.py kpeek|kset ...   # Kalshi: a market's rules, prices and twin; confirm or reject its review
+    python3 hunt/hunt.py pair <ticker> <market id> --rel ... --why ...   # a Kalshi position hedges a held one (--drop forgets it)
     python3 hunt/hunt.py build    # hunt/work/section.html (refresh.py puts it on the brief), site/hunt/*.json
 
 ### Full review
@@ -215,6 +216,40 @@ is on Polymarket, so Kalshi picks stay out of the book (no positions, smart mone
 Fees: Kalshi's taker fee is 0.07 × fee_multiplier × p × (1 − p) a contract (`kalshi.fee()`; the multiplier comes from
 `/series`, 1 for nearly all). Polymarket's, on the Polymarket leg of a pair, is the market's `feeSchedule.rate` × p ×
 (1 − p) a share (`poly_cost()`). The book's own returns still leave Polymarket's fee out.
+
+### Pairs you hold (`sync_kalshi`, `pair_econ`)
+
+Since 3 Dec 2026 the brief knows when an open Polymarket position is one leg of a cross-venue pair (Mads's first: 150
+Kalshi NO on `KXLUTNICKOUT-26SEP-27APR01` against 150 Polymarket YES on "Lutnick out by March 31, 2027").
+
+- **Reading the account.** `scan` and `build` read Mads's open Kalshi positions with a **read-only** API key (Kalshi
+  lists its scope as `read`; it can't trade). `kalshi.credentials()` takes `KALSHI_KEY_ID` and `KALSHI_PRIVATE_KEY`
+  (the PEM, or just the base64 line between its markers) from the environment, which is how the cloud environment
+  `morningbrief` gets them, else `~/.config/kalshi/private-key.pem` on Mads's Mac (line 1 `KALSHI_KEY_ID=...`, then the
+  PEM). The key is Ed25519; requests are signed with the `cryptography` package when it is installed and with the RFC
+  8032 code in kalshi.py otherwise (checked equal). Without a key, or if Kalshi doesn't answer, the run prints
+  `KALSHI ACCOUNT no key` / `unavailable` and the pairs show as of the last read (`st['kpos']`).
+- **Pairing.** `st['pairs']` maps a Kalshi ticker to the held Polymarket market it hedges and how the Kalshi YES
+  compares with the Polymarket YES (`same`, `wider`, `narrower`). A Kalshi position pairs itself (`PAIR NEW`) when the
+  scan's twin for it is a held market and the review's twin relation makes the held sides pay at least $1 together
+  (`pair_ok`: Kalshi NO + Polymarket YES needs same or narrower, Kalshi YES + Polymarket NO same or wider). Anything
+  else prints `KALSHI UNPAIRED`; the routine checks the rules and records it with `pair`, or an entry in
+  `hunt/updates.json` does (`{"id": "<Polymarket market id>", "at": ..., "why": ..., "pair": {"kalshi": "<ticker>",
+  "rel": "narrower"}}`). `PAIR BROKEN` means only one leg is still held, `PAIR WRONG WAY` that the held sides don't
+  hedge under the recorded rules.
+- **Judging it as one position.** `pair_econ` counts the matched pairs n = min(both sizes), their cost (both legs with
+  their fees; Polymarket's position cost has no fee in it, so its taker fee is added), the n dollars they are sure to
+  pay at the later end ("locked"), and what both legs sell for now: the Kalshi leg into its bids less Kalshi's taker
+  fee, the Polymarket leg into its bids, both within `SELL_DEPTH`. Rec (`pair_advice`): **Pair, hold** while holding on
+  still earns `PAIR_ANN` (10%) a year over selling both; **Pair converged, unwind** below that; **Pair unbalanced** when
+  the legs differ by a contract and more than 1%. A paired leg's own fair value plays no part, so the brief never calls
+  one leg of a hedge a sell.
+- **On the page.** In the Positions table the paired row has a "Pair: Kalshi NO 150 @ 0.61" badge, Fair reads "Pair",
+  Rec, Hold vs sell, Per yr and $ edge are the pair's, and the line under it tells the pair in words. Value, 24h and the
+  P/L chart still count only the Polymarket leg. Refresh redoes the Polymarket leg at live prices and keeps the Kalshi
+  leg's built sell price (Kalshi's API refuses browser requests: 403 with an Origin header). The Kalshi tab opens with
+  "Your pairs" (both legs, cost, pays at least, locked, sell now, left, Rec), and a candidate pair you hold is tagged
+  Held. `summary.json` has `pairs` and `kalshi_account`.
 
 Claude Code caps WebSearch at 200 calls by default, shared by the main agent and every subagent, which the review
 outgrew (on 9 Nov 2026 the subagents ran out partway and later batches kept the previous day's values).

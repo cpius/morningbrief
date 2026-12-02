@@ -12,8 +12,12 @@ venues (a name like "hegseth" counts for much more than "trump"), and end dates 
 match only proposes a twin: the research subagent reads both rule texts and says whether they ask the same thing
 ("same"), whether the Kalshi YES covers more cases ("wider") or fewer ("narrower"), or "different". Only same, wider and
 narrower twins make a cross-venue pair.
+
+The account part (credentials(), portfolio(), sell_ladder()) reads the owner's own open Kalshi positions, so the brief
+can treat a Polymarket position hedged on Kalshi as one pair. It signs GET requests with a read-only API key (Ed25519)
+and never places orders.
 """
-import datetime, json, math, re, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import base64, datetime, hashlib, json, math, os, re, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from collections import Counter, defaultdict
 
 API = 'https://api.elections.kalshi.com/trade-api/v2'
@@ -236,3 +240,134 @@ def quotes(tickers):
                                     no_bid=_f(m.get('no_bid_dollars')), no_ask=_f(m.get('no_ask_dollars')),
                                     status=m.get('status'), result=m.get('result') or '')
     return out
+
+
+
+# ---------------------------------------------------------------- the account (read-only)
+
+KEY_FILE = os.path.expanduser('~/.config/kalshi/private-key.pem')  # line 1 "KALSHI_KEY_ID=<id>", then the PEM
+_ED25519_PKCS8 = bytes.fromhex('302e020100300506032b657004220420')  # what precedes the 32-byte seed in a PKCS8 Ed25519 key
+
+
+def credentials():
+    """(key id, Ed25519 seed) for the account's read-only API key, or None. From the environment (KALSHI_KEY_ID and
+    KALSHI_PRIVATE_KEY: the PEM, or just the base64 line between its markers), else from KEY_FILE."""
+    kid, key = os.environ.get('KALSHI_KEY_ID', '').strip(), os.environ.get('KALSHI_PRIVATE_KEY', '').strip()
+    if not (kid and key) and os.path.exists(KEY_FILE):
+        text = open(KEY_FILE).read()
+        kid = next((l.split('=', 1)[1].strip() for l in text.splitlines() if l.startswith('KALSHI_KEY_ID=')), '')
+        key = text[text.find('-----BEGIN'):] if '-----BEGIN' in text else ''
+    if not (kid and key):
+        return None
+    body = ''.join(l for l in key.replace('\\n', '\n').splitlines() if l.strip() and not l.startswith('-----'))
+    der = base64.b64decode(body)
+    if not der.startswith(_ED25519_PKCS8) or len(der) != 48:
+        raise ValueError('the Kalshi key is not an Ed25519 PKCS8 key')
+    return kid, der[16:]
+
+
+# Ed25519 signing (RFC 8032, section 6), for when the cryptography package is missing. Kalshi signs nothing secret
+# back, so constant-time doesn't matter here; cryptography is used when it is installed.
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+
+
+def _add(a, b):
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    A, B = (y1 - x1) * (y2 - x2) % _P, (y1 + x1) * (y2 + x2) % _P
+    C, D = 2 * t1 * t2 * _D % _P, 2 * z1 * z2 % _P
+    E, F, G, H = B - A, D - C, D + C, B + A
+    return E * F % _P, G * H % _P, F * G % _P, E * H % _P
+
+
+def _mul(k, pt):
+    q = (0, 1, 1, 0)
+    while k:
+        if k & 1:
+            q = _add(q, pt)
+        pt, k = _add(pt, pt), k >> 1
+    return q
+
+
+def _enc(pt):
+    x, y, z, _ = pt
+    zi = pow(z, _P - 2, _P)
+    x, y = x * zi % _P, y * zi % _P
+    return int.to_bytes(y | ((x & 1) << 255), 32, 'little')
+
+
+def _base():
+    y = 4 * pow(5, _P - 2, _P) % _P
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P:
+        x = x * pow(2, (_P - 1) // 4, _P) % _P
+    if x & 1:
+        x = _P - x
+    return x, y, 1, x * y % _P
+
+
+def _sign_py(seed, msg):
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], 'little') & ((1 << 254) - 8) | (1 << 254)
+    G = _base()
+    A = _enc(_mul(a, G))
+    r = int.from_bytes(hashlib.sha512(h[32:] + msg).digest(), 'little') % _L
+    R = _enc(_mul(r, G))
+    k = int.from_bytes(hashlib.sha512(R + A + msg).digest(), 'little') % _L
+    return R + int.to_bytes((r + k * a) % _L, 32, 'little')
+
+
+def sign(seed, msg):
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        return Ed25519PrivateKey.from_private_bytes(seed).sign(msg)
+    except ImportError:
+        return _sign_py(seed, msg)
+
+
+def private_get(path, creds, tries=3):
+    """A signed GET of the account's own data: `path` from /trade-api/v2 on, query string included."""
+    kid, seed = creds
+    full = '/trade-api/v2' + path
+    for i in range(tries):
+        ts = str(int(time.time() * 1000))
+        sig = base64.b64encode(sign(seed, (ts + 'GET' + full.split('?')[0]).encode())).decode()
+        req = urllib.request.Request(API.rsplit('/trade-api', 1)[0] + full, headers=dict(
+            UA, **{'KALSHI-ACCESS-KEY': kid, 'KALSHI-ACCESS-TIMESTAMP': ts, 'KALSHI-ACCESS-SIGNATURE': sig,
+                   'Accept': 'application/json'}))
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 401, 403, 404) or i == tries - 1:
+                raise
+            time.sleep(2 * (i + 1))
+
+
+def portfolio(creds):
+    """The account's open positions: {ticker: dict(side, count, cost, fees)}. `count` is contracts held, `cost` what
+    they cost (Kalshi's market exposure, before fees) and `fees` the fees paid on the market so far."""
+    out, cursor = {}, ''
+    while True:
+        d = private_get('/portfolio/positions?limit=200&count_filter=position'
+                        + (f'&cursor={urllib.parse.quote(cursor)}' if cursor else ''), creds)
+        for m in d.get('market_positions') or []:
+            n = _f(m.get('position_fp')) or 0
+            if abs(n) < 1e-9:
+                continue
+            out[m['ticker']] = dict(side='YES' if n > 0 else 'NO', count=round(abs(n), 2),
+                                    cost=round(_f(m.get('market_exposure_dollars')) or 0, 4),
+                                    fees=round(_f(m.get('fees_paid_dollars')) or 0, 4))
+        cursor = d.get('cursor')
+        if not cursor or not d.get('market_positions'):
+            return out
+
+
+def sell_ladder(ticker, side):
+    """Bids for `side` of a market, best first, as [(price, contracts)]. Selling NO hits the NO bids."""
+    ob = get(f'{API}/markets/{urllib.parse.quote(ticker)}/orderbook').get('orderbook_fp') or {}
+    key = 'no_dollars' if side == 'NO' else 'yes_dollars'
+    return sorted(((float(p), float(q)) for p, q in ob.get(key) or []), reverse=True)
