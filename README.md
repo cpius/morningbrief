@@ -285,7 +285,8 @@ each Avg → Now sits the book's fair value for the side held (`pick['fair']`, g
 its reasoning and date on hover. No Sell or share buttons. `build` writes `site/positions/index.html` with the build's
 positions and the fair value of every pick; the page fetches the positions again from the Data API (it allows any
 origin) on opening and on Refresh, so the fair values are the morning's and the prices live. The brief's top menu links
-it ("Polymarket view ↗") whenever the page exists.
+it ("Polymarket view ↗") whenever the page exists. The brief's own Positions table has been drawn the same way since
+the same evening (below), so this page is the stand-alone copy.
 
 Claude Code caps WebSearch at 200 calls by default, shared by the main agent and every subagent, which the review
 outgrew (on 9 Nov 2026 the subagents ran out partway and later batches kept the previous day's values).
@@ -317,13 +318,18 @@ last run's call); a pick from before them sells at its best bid. The Bid cell sh
 cent or more under the bid, or when some shares find no bid. Held positions are never auto-dropped and
 leave the book once sold, unless they are also hunt picks. This table is the page's Positions table (its tab in the
 brief's group of the menu): it opens the section, above the hunt, inside `#hunt-scope`, and refresh.py fills in its
-Value and 24h columns, the "Why it moved" notes and the footer's totals (see refresh.py above). My reasoning sits in a
-row of its own under each position (`more_row()`, `tr.more`), with any "Why it moved" note, so the 12 columns fit
-1304px; below 1290px Smart $ hides. Its Rec, Shares, Value, Hold vs sell, Per yr, $ edge, Smart $ and 24h heads
-sort the table (`SORT_JS`, which keeps each `tr.more` under its position; click again to reverse). Rec sorts sell,
-reduce, keep, expand; blanks go last. It opens sorted by Value, largest first (`SORT_JS` sorts it from the filled-in
-cells on load), and a Refresh re-sorts it at the live figures (`REFRESH_JS` updates each cell's `data-v` sort value
-with the cell; Value and 24h stay as built). deep.py's "Deep dive" chips find its rows by token (`HELD_ROW`).
+Value and 24h columns, the "Why it moved" notes and the footer's totals (see refresh.py above). Since 3 Dec 2026 (Mads's
+request) it is drawn as Polymarket's own positions list, in Polymarket's colours (its dark theme; a light one of ours in
+the brief's light theme): market image, side at the average price and shares, Avg → Now with my fair value under it
+(green above the price, red below), Traded (shares × average), To win, Value with P/L against shares × average; then
+24H (refresh.py's chart and the day's change) and Rec, with the Rec filter above it. Every position has a details row
+under it (`tr.more`, hidden until the row or its ▾ is clicked) with its badges, the hunt's figures (Bid, Fair, Hold vs
+sell, Per yr, $ edge, Smart $), my reasoning and any "Why it moved" note (the 24H cell says "Why it moved ▾" when there
+is one). Traded, To win, Value, 24H and Rec sort the table (`SORT_JS`, which keeps each `tr.more` under its position and
+shades every other row shown). It opens sorted by Value, largest first, and a Refresh redraws each position's face
+from the wallet's positions (Polymarket's price, value and P/L), its Rec and hold-vs-sell figures, and re-sorts
+(`REFRESH_JS`; 24H stays as built). On phones each position is a card. deep.py's "Deep dive" chips go at the end of the
+details row's badges, found by its token and event (`HELD_MORE`; `HELD_ROW` still matches the old table).
 
 Every row has a Rec column (`advice()`). A held market (in the positions table, or a held hunt pick) is called by where
 its sell price sits against fair plus the reward (hold vs sell):

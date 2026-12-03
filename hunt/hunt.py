@@ -590,7 +590,8 @@ def sync_positions(st):
     seeded = {p['token']: p for p in read(SEED)['picks'] if p.get('fair') is not None}  # values researched when seeding
     for x in pos:
         held = dict(size=round(x['current_size'], 2), avg=x['avg_price'], cost=round(x['entry_cost_usdc'], 2),
-                    value=round(float(x.get('current_value') or 0), 2))
+                    value=round(float(x.get('current_value') or 0), 2), now=float(x.get('current_price') or 0),
+                    title=x.get('title') or '', icon=x.get('icon') or '', outcome=x.get('outcome') or '')
         if x['token_id'] in by_token:
             by_token[x['token_id']]['held'] = held
             continue
@@ -2276,43 +2277,69 @@ def held_row_html(i, p, h):
     a = advice(p)
     sv = lambda x: '' if x is None else round(x, 6)
     rank = REC_RANK.get(a[1]) if a else None
-    smart = (p.get('smart') or {}).get('share')
     tok = esc(p['token'])
-    return f'''<tr {live_attrs(p)} data-size="{d['size']}" data-avg="{d['avg']}" data-sell="{sv(h and h['sell'])}" data-i="{i}">
-  <td class="n">{i}</td>
-  <td class="mkt"><a href="{esc(p['url'])}">{esc(p['name'])}</a><div class="meta">{side_pill(p)}{badges}</div></td>
-  <td class="rec" data-k="Rec" data-v="{sv(rank)}">{rec_cell(p)}</td>
-  <td class="num" data-k="Held" data-v="{sv(d['size'])}"><b>{d['size']:,.0f}</b><div class="sub">@ {d['avg']:.3f}</div></td>
+    now = d.get('now') or (d['value'] / d['size'] if d.get('value') and d.get('size') else None)
+    traded = d['size'] * d['avg']
+    title = d.get('title') or p.get('q') or p['name']
+    word = d.get('outcome') or p.get('outcome') or ('No' if p['side'] == 'NO' else 'Yes')
+    img = (f'<img src="{esc(d["icon"])}" alt="" loading="lazy" width="48" height="48">' if d.get('icon')
+           else '<span class="pm-ph"></span>')
+    slug = (re.match(r'https://polymarket\.com/event/([^/?#"]+)', p.get('url') or '') or [None, ''])[1]
+    figs = [('Bid', f'<b>{px(p.get("bid"))}</b>{other_quote("ask", p.get("ask"))}{move}{sells}'), ('Fair', fair),
+            ('Hold vs sell', hvs), ('Per yr', per_yr), ('$ edge', edge), ('Smart $', smart_cell(p))]
+    dl = ''.join(f'<div><dt>{k}</dt><dd data-k="{k}">{v}</dd></div>' for k, v in figs)
+    return f'''<tr {live_attrs(p)} data-size="{d['size']}" data-avg="{d['avg']}" data-sell="{sv(h and h['sell'])}" data-i="{i}" data-word="{esc(word)}">
+  <td class="mkt"><div class="pm-m">{img}<div class="pm-t"><a href="{esc(p['url'])}" title="{esc(title)}">{esc(title)}</a><div class="pm-sub"><span class="pmb {p['side'].lower()}"><span class="side">{esc(word)}</span> <span class="pmb-avg">{pm_cents(d['avg'])}</span></span><span data-k="Held">{d['size']:,.1f} shares</span></div></div></div></td>
+  <td class="pm-an" data-k="Now">{pm_now(d['avg'], now, None if pr else p.get('fair'), word, bool(pr))}</td>
+  <td class="num c-traded" data-k="Traded" data-v="{sv(traded)}">{pm_usd(traded)}</td>
+  <td class="num c-towin" data-k="To win" data-v="{sv(d['size'])}">{pm_usd(d['size'])}</td>
   {pos_cell('value', tok)}
-  <td class="num" data-k="Bid"><b>{px(p.get('bid'))}</b>{other_quote('ask', p.get('ask'))}{move}{sells}</td>
-  <td class="num" data-k="Fair">{fair}</td>
-  <td class="num" data-k="Hold vs sell" data-v="{sv(h and h['tot'])}">{hvs}</td>
-  <td class="num" data-k="Per yr" data-v="{sv(h and h['ann'])}">{per_yr}</td>
-  <td class="num" data-k="$ edge" data-v="{sv(h and h['edge'])}">{edge}</td>
-  <td class="num" data-k="Smart $" data-v="{sv(smart)}">{smart_cell(p)}</td>
   {pos_cell('d24', tok)}
-</tr>{more_row(tok, why)}'''
+  <td class="rec" data-k="Rec" data-v="{sv(rank)}">{rec_cell(p)}</td>
+  <td class="pm-xc"><button type="button" class="pm-x" aria-expanded="false" aria-label="Details: {esc(title)}"></button></td>
+</tr>
+<tr class="more" data-for="{tok}" data-event="{esc(slug)}" hidden><td colspan="{HELD_COLS}"><div class="pm-more"><div class="meta">{badges}</div><dl class="pm-figs">{dl}</dl>{why}<!--pos:why:{tok}--></div></td></tr>'''
+
+
+def pm_cents(x):
+    """A price as Polymarket's list writes it: 91.5¢, 93¢ (PM_JS's cents() mirrors it)."""
+    c = int(x * 1000 + 0.5) / 10
+    c = 99.9 if x < 1 and c >= 100 else 0.1 if x > 0 and c <= 0 else c
+    return (f'{c:.0f}' if c == int(c) else f'{c:.1f}') + '¢'
+
+
+def pm_usd(x):
+    return f'${abs(x):,.2f}'
+
+
+def pm_now(avg, now, fair, word, pair=False):
+    """The Positions list's Avg → Now cell: your average price, Polymarket's price now, and under them my fair value for
+    your side, green when it is above the price and red when below (PM_JS's nowCell() redoes it after a refresh)."""
+    top = f'{pm_cents(avg)} <span class="to">→</span> <b>{pm_cents(now) if now is not None else "–"}</b>'
+    if pair:
+        return top + '<div class="pm-fair flat" title="Hedged on Kalshi: Rec and the hold-vs-sell figures are the pair\'s">Pair</div>'
+    if fair is None:
+        return top + '<div class="pm-fair flat" title="No fair value yet">Fair –</div>'
+    d = fair - now if now is not None else 0
+    cls = 'flat' if abs(d) < 0.0005 else 'up' if d > 0 else 'down'
+    tip = (f'My fair value for {word}: {pm_cents(fair)}' +
+           (f', {"+" if d >= 0 else "−"}{abs(d) * 100:.1f}¢ against the price now' if now is not None else ''))
+    return top + f'<div class="pm-fair {cls}" title="{esc(tip)}"><span class="k">Fair</span> {pm_cents(fair)}</div>'
 
 
 # The Positions table's parts that come from the brief's refresh.py, which fills them in when it puts this section on the
 # page: Value (the position at Polymarket's mid, with its P/L) and 24h (the day's change net of trades, with its chart)
-# per row, a "Why it moved" note under a big mover (more_row's comment), and the totals (the comments in the footer).
-# Until then a cell shows a dash, and a comment shows nothing.
-HELD_COLS = 12
-
-
-def more_row(tok, why):
-    """The row under a position, across the table: my reasoning, then refresh.py's "Why it moved" note when the position
-    moved a lot. Without reasoning there is no row until refresh.py has a note to put in one (the comment carries the
-    table's column count). SORT_JS keeps it under its position."""
-    if not why:
-        return f'<!--pos:whyrow:{tok}:{HELD_COLS}-->'
-    return (f'\n<tr class="more"><td class="n"></td><td class="more-body" colspan="{HELD_COLS - 1}">{why}'
-            f'<!--pos:why:{tok}--></td></tr>')
+# per row, a "Why it moved" note in the details row under a big mover (the pos:why comment), and the totals (the
+# comments in the footer). Until then a cell shows a dash, and a comment shows nothing.
+# Since 3 Dec 2026 (Mads's request) the table is drawn as Polymarket's own positions list: market image, side at the
+# average price and shares, Avg → Now with my fair value under it, Traded, To win, Value; then 24H and Rec. Each position
+# has a details row under it (tr.more, hidden until the row is clicked) with its badges, the hunt's figures (Bid, Fair,
+# Hold vs sell, Per yr, $ edge, Smart $), my reasoning and the "Why it moved" note.
+HELD_COLS = 8
 
 
 def pos_cell(kind, tok):
-    label, cls = {'value': ('Value', 'num'), 'd24': ('24h', 'num d24')}[kind]
+    label, cls = {'value': ('Value', 'num c-val'), 'd24': ('24h', 'd24')}[kind]
     return f'<td class="{cls}" data-k="{label}" data-pos="{kind}:{tok}"><span class="faint">–</span></td>'
 
 
@@ -2336,39 +2363,38 @@ REC_CALLS = [('Edge reversed, sell', 'down', f'Sell price more than {MIN_EDGE * 
 
 
 def held_table_html(held):
-    def th(label, key, first='desc', title='', cls=''):
+    def th(label, key, cls, title, first='desc'):
         """A sortable column head: SORT_JS sorts by the cells' data-v, first click `first`, the next one reversed.
         The table opens largest Value first (cmd_build's order, which SORT_JS redoes from the cells), so that head starts
         out marked."""
-        attrs = (f' class="{cls}"' if cls else '') + (f' title="{title}"' if title else '')
         state = 'descending' if key == 'Value' else 'none'
-        return (f'<th{attrs} data-sort="{key}" data-first="{first}" aria-sort="{state}">'
+        return (f'<th class="{cls}" title="{title}" data-sort="{key}" data-first="{first}" aria-sort="{state}">'
                 f'<button type="button" class="sort">{label}</button></th>')
-    head = ('<thead><tr><th class="n">#</th><th class="mkt">Position</th>' +
-            th('Rec', 'Rec', 'asc', 'Edge reversed, sell: sell price more than 3% over fair. Edge gone, reduce: sell price at fair '
-               'up to 3% over. Expand: below fair, and buying more at the ask would make Picks. Keep: below fair. Bigger or '
-               'smaller edge first when hold vs sell moved since the last run (after a refresh, since the build). '
-               'Sorts sell first, then reduce, keep and expand.', 'rec') +
-            th('Shares', 'Held', title='Shares held and their average price') +
-            th('Value', 'Value', title='The position at Polymarket\'s mid (as Polymarket values it), the P/L, and what it cost') +
-            f'<th title="Best bid for your side; under it the best ask, and the average price your shares sell at when the bids from the best one down to {SELL_DEPTH * 100:.0f}¢ below it take them">Bid</th><th>Fair</th>' +
-            th('Hold vs sell', 'Hold vs sell', title='Fair ÷ sell price − 1, plus the holding reward') +
-            th('Per yr', 'Per yr', title='Hold vs sell ÷ years to resolution') +
-            th('$ edge', '$ edge', title='Shares the bids take × (fair + reward − sell price)') +
-            th('Smart $', 'Smart $', title='Share of smart-money dollars on your side') +
-            th('24h', '24h', title='The last 24 hours: the change in the position\'s value net of your trades, with the price chart '
-               '(dashed: the price 24 hours ago)', cls='d24') + '</tr></thead>')
+    head = ('<thead><tr><th class="mkt">Market</th>'
+            '<th class="pm-an" title="Your average price, then Polymarket\'s price now (the midpoint). Under them, my fair value '
+            'for your side: green when it is above the price, red when below.">Avg → Now<span class="pm-i" aria-hidden="true">i</span></th>' +
+            th('Traded', 'Traded', 'num c-traded', 'Shares × your average price') +
+            th('To win', 'To win', 'num c-towin', 'What the shares pay if your side wins: $1 each') +
+            th('Value', 'Value', 'num c-val', 'The position at Polymarket\'s price now, with the P/L against what it cost') +
+            th('24H', '24h', 'd24', 'The last 24 hours: the change in the position\'s value net of your trades, with the '
+               'price chart (dashed: the price 24 hours ago)') +
+            th('Rec', 'Rec', 'rec', f'Edge reversed, sell: sell price more than {MIN_EDGE * 100:.0f}% over fair. Edge gone, '
+               f'reduce: sell price at fair up to {MIN_EDGE * 100:.0f}% over. Expand: below fair, and buying more at the ask '
+               'would make Picks. Keep: below fair. Bigger or smaller edge first when hold vs sell moved since the last run '
+               '(after a refresh, since the build). Sorts sell first, then reduce, keep and expand.', 'asc') +
+            '<th class="pm-xc"><span class="vh">Details</span></th></tr></thead>')
     body = '\n'.join(held_row_html(i, p, h) for i, (p, h) in enumerate(held, 1))
     # the totals: refresh.py fills in the comments (see pos_cell)
-    foot = ('<tfoot><tr><td class="n"></td>'
-            f'<td class="mkt">Total, {len(held)} open positions</td><td class="rec"></td>'
-            '<td class="num" data-k="Traded"><!--pos:foot:traded--></td>'
-            '<td class="num" data-k="Value"><!--pos:foot:value--></td>'
-            '<td class="num" data-k="Sell now"><!--pos:foot:sell--></td>'
-            '<td data-k="Fair"></td><td data-k="Hold vs sell"></td><td data-k="Per yr"></td><td data-k="$ edge"></td>'
-            '<td data-k="Smart $"></td><td class="num d24" data-k="24h"><!--pos:foot:d24--></td></tr></tfoot>')
+    towin = sum(p['held']['size'] for p, _ in held)
+    foot = ('<tfoot><tr>'
+            f'<td class="mkt">Total, {len(held)} open positions</td><td class="pm-an"></td>'
+            '<td class="num c-traded"><!--pos:foot:traded--></td>'
+            f'<td class="num c-towin">{pm_usd(towin)}</td>'
+            '<td class="num c-val"><!--pos:foot:value--></td>'
+            '<td class="d24"><!--pos:foot:d24--></td>'
+            '<td class="rec"><!--pos:foot:sell--></td><td class="pm-xc"></td></tr></tfoot>')
     ranks = [REC_RANK[a[1]] if a else None for a in (advice(p) for p, _ in held)]
-    return (f'{rec_filter_html(ranks)}<div class="table-box"><table class="hunt" id="hunt-held-table">{head}'
+    return (f'{rec_filter_html(ranks)}<div class="pm-box"><table class="pm" id="hunt-held-table">{head}'
             f'<tbody>{body}</tbody>{foot}</table></div>')
 
 
@@ -2572,29 +2598,24 @@ def render(st, main, extra, noask, held, kl=None):
     held_html = ''
     if held:
         held_html = (f'<section id="hunt-positions"><h3>Your open positions: {len(held)}</h3><p class="note">Everything the '
-                     'wallet holds, with the hunt\'s analysis. <b>Value</b> is the position at Polymarket\'s mid, with the P/L '
-                     'and what it cost; <b>24h</b> is the change over the last day net of your trades, with the price '
-                     'chart (dashed: the price 24 hours ago), and a big mover gets a "Why it moved" note under it. '
-                     '<b>Hold vs sell</b> is what holding to resolution should earn over selling now: '
-                     'fair ÷ sell price − 1, plus the holding reward where the market pays it. The sell price is what your shares '
-                     f'average when the bids from the best one down to {SELL_DEPTH * 100:.0f}¢ below it take them; it shows under '
-                     'the bid when it is lower, with any shares those bids can\'t take, which count neither way. Red means the '
-                     'sell price is above my fair value. <b>Per yr</b> is the same per year to resolution. <b>$ edge</b> = shares '
-                     'the bids take × (fair + reward − sell price). '
+                     'wallet holds, laid out as Polymarket\'s own positions list. <b>Avg → Now</b> is your average price and '
+                     'Polymarket\'s price now (the midpoint); under them is my fair value for your side, green when it is '
+                     'above the price and red when below. <b>Traded</b> is shares × average price, <b>To win</b> what the '
+                     'shares pay if your side wins, <b>Value</b> the position at the price now with its P/L. <b>24H</b> is the '
+                     'change over the last day net of your trades, with the price chart (dashed: the price 24 hours ago). '
                      f'<b>Rec</b>: <b>Edge reversed, sell</b> when the sell price is more than {MIN_EDGE * 100:.0f}% over fair '
                      f'(outside a fair value\'s own error); <b>Edge gone, reduce</b> when it is at fair up to {MIN_EDGE * 100:.0f}% over; '
                      f'<b>Expand</b> when it is below fair and buying more at the ask would make Picks ({MAIN_ANN * 100:.0f}% a year); '
-                     '<b>Keep</b> when it is below fair, however thin the edge. Keep and Expand say first whether the edge got '
-                     'bigger or smaller since the last run. Sorted by Value, largest first; click Rec, Shares, Value, Hold vs '
-                     'sell, Per yr, $ edge, Smart $ or 24h to sort by it, and again to reverse. The chips above the table '
-                     'show only the Rec calls you pick (several at once if you like); All shows every position again. Refresh '
-                     'redoes Shares, Bid, Rec and the hold-vs-sell figures; Value and 24h stay as built. '
-                     '<b>Pair</b>: a position hedged on Kalshi is judged as the pair. Its Rec and hold-vs-sell figures compare '
-                     'what both legs sell for now (Kalshi\'s leg less its fee) with the $1 a pair is sure to pay: '
-                     f'<b>Pair, hold</b> while that still earns {PAIR_ANN * 100:.0f}% a year or more, <b>Pair converged, unwind</b> '
-                     'below it, and <b>Pair unbalanced</b> when the two legs differ in size. Value, 24h and P/L count only '
-                     'the Polymarket leg; the Kalshi tab lists the whole pair. After a Refresh the Kalshi leg keeps its '
-                     'built price.'
+                     '<b>Keep</b> when it is below fair, however thin the edge; Keep and Expand say first whether the edge '
+                     'got bigger or smaller since the last run. The sell price is what your shares average when the bids from '
+                     f'the best one down to {SELL_DEPTH * 100:.0f}¢ below it take them. <b>Click a position</b> for the '
+                     'hunt\'s figures (bid, hold vs sell, per year, $ edge, smart money), my reasoning and, for a big mover, '
+                     'why it moved. Sorted by Value, largest first; click Traded, To win, Value, 24H or Rec to sort by it, '
+                     'and again to reverse. The chips above show only the Rec calls you pick; All shows every position. '
+                     'Refresh redoes the prices, Value, P/L, Rec and the hold-vs-sell figures; 24H stays as built. '
+                     '<b>Pair</b>: a position hedged on Kalshi is judged as the pair: '
+                     f'<b>Pair, hold</b> while it still earns {PAIR_ANN * 100:.0f}% a year or more, <b>Pair converged, unwind</b> '
+                     'below it, and <b>Pair unbalanced</b> when the two legs differ in size; the Kalshi tab lists the whole pair.'
                      f'{f" {unvalued} not valued yet." if unvalued else ""}</p>{held_table_html(held)}</section>')
     main_html = table_html(main) if main else f'<p class="note">Nothing clears {MAIN_ANN * 100:.0f}% a year today.</p>'
     rest = len(main) - len(fresh)
@@ -2671,27 +2692,118 @@ def render(st, main, extra, noask, held, kl=None):
   td.mkt a {{ font-weight: 600; line-height: 1.35; }}
   td.mkt a.deep {{ display: inline-block; font-weight: 500; line-height: 1.5; }}  /* deep.py's chip keeps its own look */
   .meta {{ display: flex; flex-wrap: wrap; gap: 4px 6px; margin-top: 5px; }}
-  /* the Positions table: 12 columns, so they sit closer, the longer notes under a figure may wrap, and the reasoning
-     goes in a row of its own under the position (tr.more, with refresh.py's "Why it moved"); refresh.py's Value and
-     24h cells, and the totals */
-  #hunt-held-table th, #hunt-held-table td {{ padding-left: 6px; padding-right: 6px; }}
-  #hunt-held-table th, #hunt-held-table th button.sort {{ white-space: normal; vertical-align: bottom; }}
-  #hunt-held-table td.mkt {{ min-width: 180px; width: auto; }}
-  #hunt-held-table td[data-k="Bid"] .sub.down,
-  #hunt-held-table td[data-k="Hold vs sell"] .sub, #hunt-held-table td[data-k="Smart $"] .sub,
-  #hunt-held-table tfoot .sub {{ white-space: normal; }}
-  td.d24 {{ min-width: 0; background: none; }}
-  td.d24 svg.spark {{ position: static; display: block; width: 96px; height: 28px; margin: 0 0 4px auto; }}
-  td.d24 .d24-note {{ font-size: 12px; color: var(--accent); font-family: var(--body); white-space: normal; margin-top: 4px; }}
-  #hunt-held-table tr.more td {{ padding-top: 0; }}
-  tr.more .why {{ margin: 0; max-width: 120ch; }}
-  tr.more .why-box {{ max-width: 120ch; }}
-  tr.more .why + .why-box {{ margin-top: 10px; }}
-  tr:has(+ tr.more) td {{ border-bottom: 0; }}
-  tfoot td {{ border-top: 2px solid var(--ink); border-bottom: 0; background: var(--surface-2); font-weight: 600; }}
-  tfoot td.num b {{ font-weight: 600; }}
-  @media (min-width: 1041px) and (max-width: 1289px) {{  /* too narrow for all 12: Smart $ goes until the cards take over */
-    #hunt-held-table [data-k="Smart $"], #hunt-held-table th[data-sort="Smart $"] {{ display: none; }}
+  /* the Positions table, drawn as Polymarket's own positions list in its colours (sampled from its dark theme on
+     3 Dec 2026; the light theme is ours). Rows alternate in a filled pill (SORT_JS sets .alt on every other row shown);
+     a click opens the details row under a position (tr.more) with the hunt's figures, my reasoning and refresh.py's
+     "Why it moved". The brief's own table rules reach in here, so this table sets its own. */
+  #hunt-positions {{
+    --pm-bg: #FFFFFF; --pm-row: #F3F4F6; --pm-hover: #E9EBEF; --pm-ink: #0E1015; --pm-head: #3B3E45; --pm-muted: #5F646D;
+    --pm-faint: #7A7E86; --pm-dim: #A3A6AD; --pm-up: #2F8A3A; --pm-down: #C93121; --pm-no-bg: #FCE6E2; --pm-no-ink: #B42E1F;
+    --pm-yes-bg: #E1F3DE; --pm-yes-ink: #2B7A33; --pm-chip: #E4E6EA; --pm-line: #E4E6EA;
+  }}
+  .pm-box {{ background: var(--pm-bg); color: var(--pm-ink); border-radius: 14px; padding: 14px 12px 10px; overflow-x: auto;
+             font-family: "Inter", var(--body); }}
+  #hunt-held-table {{ width: 100%; min-width: 0; border-collapse: separate; border-spacing: 0; table-layout: fixed; }}
+  #hunt-held-table th {{ text-transform: none; letter-spacing: 0; font: 500 14.5px/1.3 "Inter", var(--body); color: var(--pm-head);
+                         text-align: left; padding: 2px 12px 12px; border: 0; white-space: nowrap; vertical-align: bottom; }}
+  #hunt-held-table th.mkt {{ width: auto; }} #hunt-held-table th.pm-an {{ width: 138px; }}
+  #hunt-held-table th.c-traded, #hunt-held-table th.c-towin {{ width: 112px; }} #hunt-held-table th.c-val {{ width: 150px; }}
+  #hunt-held-table th.d24 {{ width: 146px; }} #hunt-held-table th.rec {{ width: 186px; }} #hunt-held-table th.pm-xc {{ width: 36px; }}
+  #hunt-held-table th button.sort {{ font: inherit; color: inherit; display: inline-flex; align-items: center; gap: 7px; padding: 0; }}
+  #hunt-held-table th button.sort::after {{ content: '↓'; width: 16px; height: 16px; border-radius: 50%; background: var(--pm-chip);
+    font-size: 10px; line-height: 16px; text-align: center; color: var(--pm-head); visibility: hidden; }}
+  #hunt-held-table th[aria-sort="ascending"] button.sort::after {{ content: '↑'; }}
+  #hunt-held-table th[aria-sort="ascending"] button.sort, #hunt-held-table th[aria-sort="descending"] button.sort {{ color: var(--pm-head); }}
+  #hunt-held-table th[aria-sort="none"] button.sort:hover::after {{ visibility: visible; opacity: .5; color: var(--pm-head); }}
+  #hunt-held-table th button.sort:hover {{ color: var(--pm-ink); }}
+  .pm-i {{ display: inline-block; width: 13px; height: 13px; margin-left: 6px; border-radius: 50%; background: var(--pm-chip);
+           color: var(--pm-muted); font: 700 9px/13px "Inter", var(--body); text-align: center; vertical-align: 1px; }}
+  .vh {{ position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }}
+  #hunt-held-table td {{ padding: 14px 12px; border: 0; vertical-align: middle; text-align: left; font: 400 15px/1.35 "Inter", var(--body);
+                         color: var(--pm-muted); background: none; font-variant-numeric: tabular-nums; white-space: nowrap; }}
+  #hunt-held-table td::before {{ content: none; }}
+  #hunt-held-table tbody tr[data-token] {{ cursor: pointer; }}
+  #hunt-held-table tr.alt > td {{ background: var(--pm-row); }}
+  #hunt-held-table tbody tr[data-token]:hover > td, #hunt-held-table tbody tr[data-token]:hover + tr.more > td,
+  #hunt-held-table tbody tr.open > td, #hunt-held-table tbody tr.open + tr.more > td {{ background: var(--pm-hover); }}
+  #hunt-held-table tbody tr[data-token] > td:first-child {{ border-radius: 12px 0 0 12px; }}
+  #hunt-held-table tbody tr[data-token] > td:last-child {{ border-radius: 0 12px 12px 0; }}
+  #hunt-held-table tbody tr.open > td:first-child {{ border-bottom-left-radius: 0; }}
+  #hunt-held-table tbody tr.open > td:last-child {{ border-bottom-right-radius: 0; }}
+  #hunt-held-table tr.more > td {{ padding: 0 12px 16px; border-radius: 0 0 12px 12px; white-space: normal; cursor: auto; }}
+  #hunt-held-table tr[hidden] {{ display: none !important; }}
+  #hunt-held-table td.mkt {{ min-width: 0; width: auto; max-width: none; }}
+  .pm-m {{ display: flex; align-items: center; gap: 13px; min-width: 0; }}
+  .pm-m img, .pm-ph {{ flex: none; width: 48px; height: 48px; border-radius: 8px; object-fit: cover; background: var(--pm-chip); display: block; }}
+  .pm-t {{ min-width: 0; }}
+  #hunt-held-table td.mkt .pm-t > a {{ display: block; color: var(--pm-ink); font-weight: 500; font-size: 15px; line-height: 1.35;
+                                       overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-decoration: none; }}
+  #hunt-held-table td.mkt .pm-t > a:hover {{ text-decoration: underline; text-decoration-color: var(--pm-dim); text-underline-offset: 3px; }}
+  .pm-sub {{ display: flex; align-items: center; gap: 7px; margin-top: 6px; font-size: 14px; color: var(--pm-faint); white-space: nowrap; }}
+  .pmb {{ font-weight: 600; font-size: 14px; padding: 2px 7px; border-radius: 6px; }}
+  .pmb .side {{ all: unset; }}
+  .pmb.no {{ background: var(--pm-no-bg); color: var(--pm-no-ink); }} .pmb.yes {{ background: var(--pm-yes-bg); color: var(--pm-yes-ink); }}
+  #hunt-held-table td.pm-an b, #hunt-held-table td.c-val b {{ color: var(--pm-ink); font-weight: 500; }}
+  #hunt-held-table td.pm-an .to {{ margin: 0 1px; }}
+  .pm-fair {{ margin-top: 5px; font-size: 13.5px; font-weight: 500; cursor: help; }}
+  .pm-fair .k {{ color: var(--pm-faint); font-weight: 400; }}
+  #hunt-held-table .up {{ color: var(--pm-up); }} #hunt-held-table .down {{ color: var(--pm-down); }}
+  #hunt-held-table .flat {{ color: var(--pm-muted); }}
+  #hunt-held-table td.c-val b {{ display: block; font-size: 16px; }}
+  #hunt-held-table td.c-val .sub {{ font-size: 14px; margin-top: 3px; }}
+  #hunt-held-table td.d24 svg.spark {{ display: block; width: 112px; height: 30px; margin: 0 0 3px; }}
+  #hunt-held-table td.d24 .d24-l {{ font-size: 14px; }} #hunt-held-table td.d24 .d24-l b {{ font-weight: 500; }}
+  #hunt-held-table td.d24 .d24-l .mv {{ margin-left: 6px; font-size: 13px; }}
+  #hunt-held-table td.d24 .d24-note {{ font-size: 12px; color: var(--accent); white-space: normal; margin-top: 2px; }}
+  #hunt-held-table td.d24 .pm-why {{ font-size: 12px; color: var(--accent); margin-top: 2px; }}
+  #hunt-held-table td.rec {{ white-space: normal; }}
+  #hunt-held-table td.rec b {{ font-size: 12.5px; padding: 3px 10px; white-space: nowrap; }}
+  #hunt-held-table td.rec .sub {{ font-size: 12.5px; color: var(--pm-faint); margin-top: 4px; }}
+  #hunt-held-table td.pm-xc {{ padding-left: 0; text-align: right; }}
+  .pm-x {{ width: 26px; height: 26px; border: 0; border-radius: 50%; background: none; color: var(--pm-faint); cursor: pointer; padding: 0; }}
+  .pm-x::before {{ content: '▾'; font-size: 14px; display: inline-block; transition: transform .15s; }}
+  .pm-x[aria-expanded="true"]::before {{ transform: rotate(180deg); }}
+  .pm-x:hover {{ color: var(--pm-ink); background: var(--pm-chip); }}
+  .pm-x:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 1px; }}
+  @media (prefers-reduced-motion: reduce) {{ .pm-x::before {{ transition: none; }} }}
+  .pm-more {{ display: grid; gap: 10px; padding-left: 61px; color: var(--pm-muted); font-size: 14px; }}
+  .pm-more .meta {{ margin: 0; }} .pm-more .meta:empty {{ display: none; }}
+  .pm-figs {{ display: flex; flex-wrap: wrap; gap: 10px 30px; margin: 0; }}
+  .pm-figs > div {{ min-width: 84px; }}
+  .pm-figs dt {{ font-size: 12px; color: var(--pm-faint); }}
+  .pm-figs dd {{ margin: 2px 0 0; font: 13px/1.4 var(--mono); color: var(--pm-ink); font-variant-numeric: tabular-nums; }}
+  .pm-figs dd .sub {{ font-size: 12px; }}
+  .pm-figs dd.flash {{ animation: hunt-flash 2.5s ease-out; }}
+  .pm-more .why {{ margin: 0; max-width: 120ch; color: var(--pm-muted); }}
+  .pm-more .why-box {{ max-width: 120ch; margin: 0; }}
+  #hunt-held-table tfoot td {{ border-top: 1px solid var(--pm-line); background: none; color: var(--pm-ink); font-weight: 600; padding-top: 14px; }}
+  #hunt-held-table tfoot td b {{ font-weight: 600; }}
+  #hunt-held-table tfoot .sub {{ font-weight: 400; color: var(--pm-faint); white-space: normal; }}
+  @media (max-width: 900px) {{
+    #hunt-held-table .c-traded, #hunt-held-table .c-towin {{ display: none; }}
+  }}
+  @media (max-width: 640px) {{  /* phones: a card per position, the name on top, then Avg → Now and Value, then 24H and Rec */
+    .pm-box {{ padding: 6px; }}
+    #hunt-held-table thead {{ display: none; }}
+    #hunt-held-table, #hunt-held-table tbody, #hunt-held-table tfoot {{ display: block; }}
+    #hunt-held-table tr[data-token], #hunt-held-table tfoot tr {{ display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 28px;
+      align-items: center; gap: 10px 12px; padding: 12px 10px; border-radius: 12px; }}
+    #hunt-held-table tr.open {{ border-radius: 12px 12px 0 0; }}
+    #hunt-held-table tr[data-token] > td, #hunt-held-table tfoot td {{ padding: 0; background: none !important; border-radius: 0 !important; border: 0; }}
+    #hunt-held-table tr.alt, #hunt-held-table tr.more.alt {{ background: var(--pm-row); }}
+    #hunt-held-table tbody tr[data-token]:hover, #hunt-held-table tbody tr.open, #hunt-held-table tbody tr.open + tr.more {{ background: var(--pm-hover); }}
+    #hunt-held-table td.mkt {{ grid-column: 1 / -1; }}
+    #hunt-held-table td.pm-an {{ grid-area: 2 / 1; }} #hunt-held-table td.c-val {{ grid-area: 2 / 2; }} #hunt-held-table td.pm-xc {{ grid-area: 2 / 3; }}
+    #hunt-held-table td.d24 {{ grid-area: 3 / 1; }} #hunt-held-table td.rec {{ grid-area: 3 / 2 / auto / -1; }}
+    #hunt-held-table tr.more {{ display: block; border-radius: 0 0 12px 12px; }}
+    #hunt-held-table tr.more > td {{ display: block; padding: 0 10px 14px; background: none !important; }}
+    #hunt-held-table tfoot tr {{ grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border-top: 1px solid var(--pm-line); border-radius: 0; }}
+    #hunt-held-table tfoot td.pm-an, #hunt-held-table tfoot td.pm-xc, #hunt-held-table tfoot td.c-traded,
+    #hunt-held-table tfoot td.c-towin {{ display: none; }}
+    #hunt-held-table tfoot td.mkt {{ grid-column: 1 / -1; }}
+    #hunt-held-table tfoot td.d24 {{ grid-column: 1; }} #hunt-held-table tfoot td.c-val {{ grid-column: 2; grid-row: 2; }}
+    #hunt-held-table tfoot td.rec {{ grid-column: 1 / -1; }}
+    .pm-m img, .pm-ph {{ width: 40px; height: 40px; }} .pm-more {{ padding-left: 0; }}
   }}
   .side, .apr, .tag, .new, .held {{ font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px; line-height: 1.5; }}
   .side {{ font-family: var(--mono); border: 1px solid var(--rule); background: var(--surface-2); }}
@@ -2817,13 +2929,11 @@ def render(st, main, extra, noask, held, kl=None):
     td.rec {{ grid-column: span 2; }}  /* room for "Smaller edge, expand" */
     td.num {{ text-align: left; white-space: normal; }}
     td.num::before, td.rec::before {{ content: attr(data-k); display: block; font-family: var(--body); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--faint); font-weight: 600; }}
-    #hunt-held-table td.mkt {{ min-width: 0; width: auto; }}
     td.d24 {{ grid-column: span 2; }}  /* room for the chart */
     td.d24 svg.spark {{ margin-left: 0; }}
     table.hunt tfoot {{ display: block; }}
     table.hunt tr.more {{ display: block; padding: 0 14px 16px; }}
     table.hunt tr:has(+ tr.more) {{ border-bottom: 0; }}
-    #hunt-held-table tr.more td {{ padding: 0; }}
     tfoot td:empty {{ display: none; }}
   }}
   @media print {{
@@ -2835,8 +2945,10 @@ def render(st, main, extra, noask, held, kl=None):
 }}
 @media (prefers-color-scheme: dark) {{
   :root:not([data-theme="light"]) #hunt-scope {{ --gold: #F2C14E; --gold-bg: #33290C; --gold-line: #7A5D16; }}
+  :root:not([data-theme="light"]) #hunt-scope #hunt-positions {{ --pm-bg: #0C0E13; --pm-row: #14171D; --pm-hover: #1A1E25; --pm-ink: #FFFFFF; --pm-head: #D3D4D8; --pm-muted: #9A9EA6; --pm-faint: #7E8189; --pm-dim: #63646A; --pm-up: #44913E; --pm-down: #C93121; --pm-no-bg: #400803; --pm-no-ink: #EB806C; --pm-yes-bg: #1A3F11; --pm-yes-ink: #83E189; --pm-chip: #2A2D33; --pm-line: #22262E; }}
 }}
 :root[data-theme="dark"] #hunt-scope {{ --gold: #F2C14E; --gold-bg: #33290C; --gold-line: #7A5D16; }}
+:root[data-theme="dark"] #hunt-scope #hunt-positions {{ --pm-bg: #0C0E13; --pm-row: #14171D; --pm-hover: #1A1E25; --pm-ink: #FFFFFF; --pm-head: #D3D4D8; --pm-muted: #9A9EA6; --pm-faint: #7E8189; --pm-dim: #63646A; --pm-up: #44913E; --pm-down: #C93121; --pm-no-bg: #400803; --pm-no-ink: #EB806C; --pm-yes-bg: #1A3F11; --pm-yes-ink: #83E189; --pm-chip: #2A2D33; --pm-line: #22262E; }}
 /* The recent moves after a Refresh: a card under the Profit/Loss one. It ships in this section, hidden, and
    REFRESH_JS moves it up there, so its rules stand outside #hunt-scope. */
 #hunt-moves {{
@@ -3458,7 +3570,11 @@ REFRESH_JS = r"""
     const [days, yrs] = span(end), reward = hold ? APR * yrs * (bid + fair) / 2 : 0, tot = (fair + reward) / bid - 1;
     return { tot, bonus: reward / bid, ann: perYear(tot, days), edge: size * (fair + reward - bid), value: size * bid };
   };
-  const cell = (tr, k) => tr.querySelector(`td[data-k="${k}"]`);
+  // a row's cell by its name; a position's hunt figures sit in the details row under it (tr.more)
+  const cell = (tr, k) => {
+    const c = tr.querySelector(`[data-k="${k}"]`), w = tr.nextElementSibling;
+    return c || (w && w.classList.contains('more') ? w.querySelector(`[data-k="${k}"]`) : null);
+  };
   const put = (td, html) => {  // flash the cell only when its number changed, not just its "was" line
     if (!td) return;
     const lead = () => (td.firstElementChild || td).textContent, old = lead();
@@ -3611,7 +3727,8 @@ REFRESH_JS = r"""
     try {
       const r = await fetch(`https://data-api.polymarket.com/v2/positions?user=${btn.dataset.wallet}&limit=500&filter_amount=0.1`);
       if (!r.ok) return null;
-      const data = (await r.json()).data || [], own = x => ({ size: Math.round(x.current_size * 100) / 100, avg: +x.avg_price });
+      const data = (await r.json()).data || [];
+      const own = x => ({ size: Math.round(x.current_size * 100) / 100, avg: +x.avg_price, cur: +x.current_price, value: +x.current_value });
       const open = new Map(data.filter(x => !x.redeemable && +x.current_price > 0 && +x.current_price < 1).map(x => [x.token_id, own(x)]));
       open.settled = new Map(data.filter(x => x.redeemable).map(x => [x.token_id, { ...own(x), paid: +x.current_price >= 0.5 ? 1 : 0 }]));
       return open;
@@ -3619,13 +3736,39 @@ REFRESH_JS = r"""
       return null;
     }
   };
+  // The Positions list's face, as hunt.py's pm_cents()/pm_now() and refresh.py's value_cell() write it: the shares and
+  // average under the name, Avg → Now with my fair value (green above the price now, red below), Traded, To win, and
+  // Value with its P/L against shares × average, all from the wallet's positions now (Polymarket's own figures).
+  const pmCents = x => { let c = Math.floor(x * 1000 + 0.5) / 10; if (x < 1 && c >= 100) c = 99.9; else if (x > 0 && c <= 0) c = 0.1;
+    return (Number.isInteger(c) ? String(c) : c.toFixed(1)) + '¢'; };
+  const pmUsd = x => '$' + Math.abs(x).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const face = (tr, p) => {
+    const sh = cell(tr, 'Held');
+    if (sh) sh.textContent = p ? `${p.size.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} shares` : 'sold';
+    if (!p || !(p.avg > 0) || isNaN(p.cur)) return;
+    const avg = tr.querySelector('.pmb-avg');
+    if (avg) avg.textContent = pmCents(p.avg);
+    const base = p.size * p.avg, value = isNaN(p.value) ? p.size * p.cur : p.value, pl = value - base;
+    const f = tr.querySelector('.pm-fair'), fair = tr.dataset.fair;
+    if (f && fair !== '' && !tr.dataset.pair) {
+      const d = +fair - p.cur;
+      f.className = 'pm-fair ' + (Math.abs(d) < 5e-4 ? 'flat' : d > 0 ? 'up' : 'down');
+      f.title = `My fair value for ${tr.dataset.word || 'your side'}: ${pmCents(+fair)}, ${d >= 0 ? '+' : '−'}${Math.abs(d * 100).toFixed(1)}¢ against the price now`;
+    }
+    const now = cell(tr, 'Now');
+    if (now) now.innerHTML = `${pmCents(p.avg)} <span class="to">→</span> <b>${pmCents(p.cur)}</b>${f ? f.outerHTML : ''}`;
+    put(cell(tr, 'Traded'), pmUsd(base)); setV(cell(tr, 'Traded'), base);
+    put(cell(tr, 'To win'), pmUsd(p.size)); setV(cell(tr, 'To win'), p.size);
+    const tone = Math.round(pl * 100) > 0 ? 'up' : Math.round(pl * 100) < 0 ? 'down' : 'flat';
+    put(cell(tr, 'Value'), `<b>${pmUsd(value)}</b><div class="sub ${tone}">${pl >= -0.005 ? '+' : '-'}${pmUsd(pl)} ` +
+                           `(${base ? Math.abs(pl / base * 100).toFixed(2) : '0.00'}%)</div>`);
+    setV(cell(tr, 'Value'), value);
+  };
   const markHeld = (tr, p) => {  // a row as the wallet holds it now: the "$36 @ 0.30" badge on a pick, the shares on a position
     tr.dataset.held = p ? '1' : '0';
     if (tr.dataset.size) {
       tr.dataset.size = p ? p.size : 0;
-      put(cell(tr, 'Held'), p ? `<b>${Math.round(p.size).toLocaleString('en-US')}</b><div class="sub">@ ${p.avg.toFixed(3)}</div>`
-                              : '<b>0</b><div class="sub down">sold</div>');
-      setV(cell(tr, 'Held'), p ? p.size : 0);
+      face(tr, p);
       return;
     }
     const meta = tr.querySelector('.meta');
@@ -3909,9 +4052,12 @@ SORT_JS = r"""
       const k = rec(tr), on = !show.size || show.has(k), w = moved.get(tr);
       counts[k] = (counts[k] || 0) + 1;
       tr.hidden = !on;
-      if (w) { w.hidden = !on; w.classList.remove('end'); }
+      if (w) { w.hidden = !on || !tr.classList.contains('open'); w.classList.remove('end'); }
       tr.classList.remove('end');
-      if (on) { const c = tr.querySelector('td.n'); if (c) c.textContent = ++n; last = w || tr; }
+      if (on) { const c = tr.querySelector('td.n'); ++n; if (c) c.textContent = n; last = w && !w.hidden ? w : tr; }
+      // every other row shown sits in a filled pill, as on Polymarket's list; its details row with it
+      tr.classList.toggle('alt', on && n % 2 === 1);
+      if (w) w.classList.toggle('alt', on && n % 2 === 1);
     }
     if (last) last.classList.add('end');
     chips.forEach(b => {
@@ -3933,6 +4079,21 @@ SORT_JS = r"""
     if (!k) show.clear(); else if (!show.delete(k)) show.add(k);
     apply();
   }));
+  // a click on a position (not on its link) opens its details row: the hunt's figures, my reasoning, why it moved
+  const open = (tr, on) => {
+    const w = moved.get(tr);
+    if (!w) return;
+    tr.classList.toggle('open', on);
+    w.hidden = !on || tr.hidden;
+    const x = tr.querySelector('.pm-x');
+    if (x) x.setAttribute('aria-expanded', on);
+  };
+  body.addEventListener('click', e => {
+    const tr = e.target.closest('tr[data-token]');
+    if (!tr || !moved.has(tr) || e.target.closest('a, input, label')) return;
+    if (!e.target.closest('.pm-x') && String(getSelection()).length) return;  // selecting text, not opening
+    open(tr, !tr.classList.contains('open'));
+  });
   document.addEventListener('hunt:refreshed', apply);
   apply();  // the opening order from the cells refresh.py filled in (Value, largest first)
 })();
