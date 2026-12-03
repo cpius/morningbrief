@@ -276,6 +276,17 @@ it ("All pairs ↗"), and so does the Kalshi part.
   A deploy built some other way than `deploy.body()` must carry the same `vercel.json`, or the page falls back to the
   build's Kalshi prices. Moved costs flash and show the change in cents.
 
+### Polymarket view (`positions_page`, `/positions/`)
+
+Since 3 Dec 2026 (Mads's request) https://morningbrief.dorup.dk/positions/ lists the open positions the way
+Polymarket's own Positions list does, in its dark colours: market image, side at the average price and shares,
+Avg → Now, Traded (shares × average), To win, Value with P/L, largest Value first (Traded, To win and Value sort). Under
+each Avg → Now sits the book's fair value for the side held (`pick['fair']`, green above the price, red below), with
+its reasoning and date on hover. No Sell or share buttons. `build` writes `site/positions/index.html` with the build's
+positions and the fair value of every pick; the page fetches the positions again from the Data API (it allows any
+origin) on opening and on Refresh, so the fair values are the morning's and the prices live. The brief's top menu links
+it ("Polymarket view ↗") whenever the page exists.
+
 Claude Code caps WebSearch at 200 calls by default, shared by the main agent and every subagent, which the review
 outgrew (on 9 Nov 2026 the subagents ran out partway and later batches kept the previous day's values).
 `.claude/settings.json` raises the cap to 4,000 with `CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION`. The run log shows each
