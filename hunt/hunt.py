@@ -82,6 +82,7 @@ SEED_WALLETS = os.path.join(HERE, 'seed-wallets.json')
 UPDATES = os.path.join(HERE, 'updates.json')  # fair values revised outside the routine (deep dives), applied once by pull; an entry with "add" queues a new pick
 SITE = os.path.join(ROOT, 'site', 'hunt')
 PAIRS_SITE = os.path.join(ROOT, 'site', 'pairs')  # /pairs/: every cross-venue pair found, with live prices on Refresh
+POSITIONS_SITE = os.path.join(ROOT, 'site', 'positions')  # /positions/: the positions as Polymarket lists them, with the book's fair values
 SECTION = os.path.join(WORK, 'section.html')  # the brief's Mispricing hunt section; refresh.py puts it on the page ...
 NAV = os.path.join(WORK, 'nav.json')  # ... and the hunt's tabs and Refresh button in the page's top menu
 LIVE = 'https://nothing-ever-happens-book.vercel.app/hunt/'
@@ -1475,6 +1476,39 @@ def cmd_pair(a):
           + ('' if k else '; no Kalshi position read for it yet'))
 
 
+# ---------------------------------------------------------------- the positions page (/positions/)
+
+POS_KEYS = ('token_id', 'title', 'icon', 'outcome', 'outcome_index', 'avg_price', 'current_size', 'current_price',
+            'current_value', 'event_slug', 'slug', 'redeemable')
+
+
+def positions_page(st):
+    """site/positions/index.html: the wallet's open positions laid out as Polymarket's own Positions list (market
+    image, side at the average price and shares, Avg → Now, Traded, To win, Value with P/L), in Polymarket's dark
+    colours, with the book's latest fair value for the side held under each Avg → Now. The page opens with the build's
+    positions and fetches them again at once and on Refresh (Polymarket's Data API allows any origin); the fair values
+    are the build's, for every pick in the book, so a position bought since the build still gets one if it is a pick.
+    Returns the number of positions at the build."""
+    try:
+        pos = pages(f'{DATA}/v2/positions?user={WALLET}&limit=500&filter_amount=0.1')
+    except Exception as e:
+        print(f'positions page: positions unavailable ({e!r}); the page fetches them when opened')
+        pos = []
+    pos = [{k: x.get(k) for k in POS_KEYS} for x in pos if not x.get('redeemable')]
+    pos.sort(key=lambda x: -float(x.get('current_value') or 0))
+    fairs = {p['token']: dict(fair=p['fair'], at=(p.get('reviewed') or p.get('added') or '')[:10], why=p.get('why') or '')
+             for p in st['picks'] if p.get('token') and p.get('fair') is not None and not p.get('closed')}
+    data = dict(at=at_now(), wallet=WALLET, data=DATA, positions=pos, fairs=fairs)
+    os.makedirs(POSITIONS_SITE, exist_ok=True)
+    blob = json.dumps(data, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
+    with open(os.path.join(POSITIONS_SITE, 'index.html'), 'w') as fh:
+        fh.write(POSITIONS_HTML.replace('__ICON__', favicon()).replace('__BUILT__', f'{NOW:%-d %b %H:%M}')
+                 .replace('__DATA__', blob))
+    have = sum(1 for x in pos if x['token_id'] in fairs)
+    print(f"positions page (site/positions/index.html): {len(pos)} positions, {have} with a fair value from the book")
+    return len(pos)
+
+
 # ---------------------------------------------------------------- the pairs page (/pairs/)
 
 def pair_list(st):
@@ -1806,6 +1840,10 @@ def cmd_build(a):
         pairs_page(st)
     except Exception as e:
         print(f'warning: pairs page left out: {e!r}')
+    try:  # /positions/: Polymarket's positions list with the book's fair values; never a reason for the build to fail
+        positions_page(st)
+    except Exception as e:
+        print(f'warning: positions page left out: {e!r}')
 
     os.makedirs(SITE, exist_ok=True)
     os.makedirs(WORK, exist_ok=True)
@@ -2931,6 +2969,207 @@ location.replace('/#' + (parts.includes(h) ? 'hunt-' + h : /^m\d+$/.test(h) ? h 
 
 # The page's Refresh button (the hunt's, in the top menu): live order books from Polymarket's CLOB (it allows any origin), the same math as econ(),
 # hold_econ() and advice(), written into the rows in place. Nothing is researched and nothing is saved.
+# /positions/ (positions_page()): the positions as Polymarket's own Positions list draws them, in its dark colours (taken
+# from a screenshot of it, 3 Dec), drawn by its script from the data block (__DATA__) at the build's positions, then
+# at live ones: it fetches them again on opening and on each click of Refresh. Under each Avg → Now sits the book's
+# fair value for the side held (green above the price, red below), with its reasoning on hover. No Sell or share
+# buttons.
+POSITIONS_HTML = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="dark">
+<title>Positions · Morning brief</title>
+<link rel="icon" type="image/svg+xml" href="__ICON__">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<style>
+:root { --bg:#0C0E13; --row:#14171D; --hover:#1A1E25; --ink:#FFFFFF; --head:#D3D4D8; --muted:#9A9EA6; --faint:#7E8189;
+  --dim:#63646A; --line:#22262E; --up:#44913E; --down:#C93121; --no-bg:#400803; --no-ink:#EB806C; --yes-bg:#1A3F11;
+  --yes-ink:#83E189; --accent:#4A6CF7;
+  --font:"Inter",system-ui,-apple-system,"Segoe UI",sans-serif; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font); font-size: 15px; line-height: 1.4;
+  -webkit-font-smoothing: antialiased; }
+.wrap { max-width: 1060px; margin: 0 auto; padding: 26px 20px 64px; }
+a { color: inherit; text-decoration: none; }
+.back { color: var(--muted); font-size: 14px; font-weight: 500; } .back:hover { color: var(--ink); }
+h1 { font-size: 26px; font-weight: 600; letter-spacing: -.01em; margin: 14px 0 4px; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 0 0 18px; font-size: 14px; color: var(--muted); }
+.bar b { color: var(--ink); font-weight: 600; }
+#pos-refresh { display: inline-flex; align-items: center; gap: 7px; font: 600 14px var(--font); color: var(--ink);
+  background: var(--row); border: 1px solid var(--line); border-radius: 8px; padding: 6px 13px; cursor: pointer; margin-left: auto; }
+#pos-refresh:hover { background: var(--hover); }
+#pos-refresh:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#pos-refresh:disabled { cursor: progress; opacity: .7; }
+#pos-refresh.busy span[aria-hidden] { display: inline-block; animation: spin 1s linear infinite; }
+#pos-refresh.err { color: var(--no-ink); }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #pos-refresh.busy span[aria-hidden] { animation: none; } }
+#pos-at { font-size: 12.5px; color: var(--faint); width: 100%; }
+.grid { display: grid; grid-template-columns: minmax(0, 1fr) 150px 118px 118px 170px; column-gap: 12px; align-items: center; }
+.head { padding: 0 18px 12px; color: var(--head); font-size: 15px; }
+.head button { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 7px; color: var(--head); }
+.head button:hover { color: var(--ink); }
+.head button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+.head .arr { display: none; width: 16px; height: 16px; border-radius: 50%; background: #2A2D33; color: var(--head);
+  font-size: 10px; line-height: 16px; text-align: center; }
+.head [aria-sort] .arr { display: inline-block; }
+.info { display: inline-block; width: 13px; height: 13px; margin-left: 6px; border-radius: 50%; background: #2A2D33;
+  color: var(--muted); font: 700 9px/13px var(--font); text-align: center; vertical-align: 1px; cursor: help; }
+.row { padding: 15px 18px; border-radius: 12px; }
+.row:nth-child(odd) { background: var(--row); }
+.row:hover { background: var(--hover); }
+.mkt { display: flex; align-items: center; gap: 13px; min-width: 0; }
+.mkt img, .mkt .ph { flex: none; width: 48px; height: 48px; border-radius: 8px; object-fit: cover; background: #1F232B; }
+.t { min-width: 0; }
+.title { display: block; font-weight: 500; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.title:hover { text-decoration: underline; text-decoration-color: var(--dim); text-underline-offset: 3px; }
+.sub { display: flex; align-items: center; gap: 7px; margin-top: 6px; font-size: 14px; color: var(--faint); white-space: nowrap; }
+.side { font-weight: 600; font-size: 14px; padding: 2px 7px; border-radius: 6px; }
+.side.no { background: var(--no-bg); color: var(--no-ink); } .side.yes { background: var(--yes-bg); color: var(--yes-ink); }
+.num { color: var(--muted); font-size: 15.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.an b { color: var(--ink); font-weight: 500; } .an .to { color: var(--muted); margin: 0 2px; }
+.fair { margin-top: 5px; font-size: 13.5px; font-weight: 500; cursor: help; }
+.fair .k { color: var(--faint); font-weight: 400; }
+.val b { display: block; font-size: 16px; font-weight: 500; color: var(--ink); }
+.val .pl { margin-top: 3px; font-size: 14px; }
+.up { color: var(--up); } .down { color: var(--down); } .flat { color: var(--muted); }
+.row.moved { animation: flash 2.4s ease-out; }
+@keyframes flash { from { box-shadow: inset 0 0 0 999px rgba(74,108,247,.14); } to { box-shadow: inset 0 0 0 999px transparent; } }
+@media (prefers-reduced-motion: reduce) { .row.moved { animation: none; } }
+.empty { padding: 30px 18px; color: var(--muted); }
+footer { margin-top: 30px; padding-top: 14px; border-top: 1px solid var(--line); font-size: 13px; color: var(--faint); }
+footer a { color: var(--muted); text-decoration: underline; text-decoration-color: var(--dim); }
+@media (max-width: 820px) {
+  .grid { grid-template-columns: minmax(0, 1fr) 120px 130px; }
+  .grid > .c-traded, .grid > .c-towin { display: none; }
+  .row, .head { padding-left: 12px; padding-right: 12px; }
+  .wrap { padding: 18px 10px 56px; }
+}
+@media (max-width: 520px) { .grid { grid-template-columns: minmax(0, 1fr) 104px; } .grid > .c-val { display: none; }
+  .mkt img, .mkt .ph { width: 40px; height: 40px; } }
+</style></head>
+<body><div class="wrap">
+<a class="back" href="/">← Morning brief</a>
+<h1>Positions</h1>
+<div class="bar">
+  <span id="pos-counts"></span>
+  <button type="button" id="pos-refresh" title="Fetch the positions again from Polymarket"><span aria-hidden="true">↻</span><span class="lbl">Refresh</span></button>
+  <span id="pos-at">Positions from the build at __BUILT__</span>
+</div>
+<div class="list" role="table" aria-label="Open positions">
+<div class="head grid" role="row">
+  <span role="columnheader">Market</span>
+  <span role="columnheader">Avg → Now<span class="info" title="Your average price, then the market's price now (the midpoint, as Polymarket shows it). Under it, the hunt book's latest fair value for your side: green where it is above the price, red where below. Hover a fair value for its reasoning.">i</span></span>
+  <span role="columnheader" class="c-traded"><button type="button" data-sort="traded">Traded <span class="arr" aria-hidden="true">↓</span></button></span>
+  <span role="columnheader" class="c-towin"><button type="button" data-sort="towin">To win <span class="arr" aria-hidden="true">↓</span></button></span>
+  <span role="columnheader" class="c-val"><button type="button" data-sort="value" aria-sort="descending">Value <span class="arr" aria-hidden="true">↓</span></button></span>
+</div>
+<div id="rows" role="rowgroup"><div class="empty">The list needs JavaScript.</div></div>
+</div>
+<footer>Fair values are the hunt book's, from the morning build (the daily review and the deep dives); prices and
+positions are Polymarket's, live when the page opens. Nothing here is financial advice.
+<a href="/#hunt-positions">The brief's Positions table</a> · <a href="/">Morning brief</a></footer>
+</div>
+<script type="application/json" id="pos-data">__DATA__</script>
+<script>
+(() => {
+  const D = JSON.parse(document.getElementById('pos-data').textContent);
+  const $ = s => document.querySelector(s);
+  const rowsEl = $('#rows'), btn = $('#pos-refresh'), lbl = btn.querySelector('.lbl'), stamp = $('#pos-at'), counts = $('#pos-counts');
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  // Polymarket's own formats: 91.5¢ / 93¢, $2,738.33, 2,993.0 shares, +$45.20 (1.65%), -$0.57 (0.07%)
+  const cents = p => { let c = Math.round(p * 1000) / 10; if (p < 1 && c >= 100) c = 99.9; if (p > 0 && c <= 0) c = 0.1;
+    return (Number.isInteger(c) ? String(c) : c.toFixed(1)) + '¢'; };
+  const usd = x => '$' + Math.abs(x).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const shares = x => x.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const econ = x => {
+    const size = +x.current_size, avg = +x.avg_price, now = +x.current_price;
+    const traded = size * avg, value = x.current_value != null ? +x.current_value : size * now;
+    return { size, avg, now, traded, towin: size, value, pl: value - traded, pct: traded > 0 ? (value - traded) / traded : 0 };
+  };
+  let sortKey = 'value', sortDir = -1, pos = D.positions, moved = new Set(), first = true;
+  const row = x => {
+    const e = x.e, f = D.fairs[x.token_id], no = x.outcome_index === 1 || /^no$/i.test(x.outcome || '');
+    const url = x.event_slug ? `https://polymarket.com/event/${encodeURIComponent(x.event_slug)}` + (x.slug && x.slug !== x.event_slug ? `/${encodeURIComponent(x.slug)}` : '') : null;
+    let fair = '<div class="fair flat" title="Not in the hunt book yet: no fair value">Fair –</div>';
+    if (f) {
+      const d = f.fair - e.now, cls = Math.abs(d) < 0.0005 ? 'flat' : d > 0 ? 'up' : 'down';
+      const tip = `Fair ${cents(f.fair)} for ${x.outcome}, ${d >= 0 ? '+' : '−'}${Math.abs(d * 100).toFixed(1)}¢ against the price now` +
+        (f.at ? ` (set ${f.at})` : '') + (f.why ? `\n\n${f.why}` : '');
+      fair = `<div class="fair ${cls}" title="${esc(tip)}"><span class="k">Fair</span> ${cents(f.fair)}</div>`;
+    }
+    const pl = e.pl, plc = pl >= 0.005 ? 'up' : pl <= -0.005 ? 'down' : 'flat';
+    const img = x.icon ? `<img src="${esc(x.icon)}" alt="" loading="lazy" width="48" height="48">` : '<span class="ph"></span>';
+    const link = (h, cls) => url ? `<a class="${cls}" href="${esc(url)}" target="_blank" rel="noopener">${h}</a>` : `<span class="${cls}">${h}</span>`;
+    return `<div class="row grid${moved.has(x.token_id) ? ' moved' : ''}" role="row">
+<div class="mkt" role="cell">${url ? `<a href="${esc(url)}" target="_blank" rel="noopener" tabindex="-1" aria-hidden="true">${img}</a>` : img}
+<div class="t">${link(esc(x.title), 'title')}<div class="sub"><span class="side ${no ? 'no' : 'yes'}">${esc(x.outcome)} ${cents(e.avg)}</span>${shares(e.size)} shares</div></div></div>
+<div class="an num" role="cell">${cents(e.avg)} <span class="to">→</span> <b>${cents(e.now)}</b>${fair}</div>
+<div class="num c-traded" role="cell">${usd(e.traded)}</div>
+<div class="num c-towin" role="cell">${usd(e.towin)}</div>
+<div class="val c-val" role="cell"><b>${usd(e.value)}</b><div class="pl ${plc}">${pl >= 0 ? '+' : '-'}${usd(pl)} (${Math.abs(e.pct * 100).toFixed(2)}%)</div></div>
+</div>`;
+  };
+  const render = () => {
+    for (const x of pos) x.e = econ(x);
+    const list = pos.slice().sort((a, b) => (a.e[sortKey] - b.e[sortKey]) * sortDir || b.e.value - a.e.value);
+    rowsEl.innerHTML = list.map(row).join('') || '<div class="empty">No open positions.</div>';
+    const val = pos.reduce((s, x) => s + x.e.value, 0), pl = pos.reduce((s, x) => s + x.e.pl, 0);
+    const nf = pos.filter(x => D.fairs[x.token_id]).length;
+    counts.innerHTML = `<b>${pos.length}</b> positions · Value <b>${usd(val)}</b> · P/L <b class="${pl >= 0 ? 'up' : 'down'}">${pl >= 0 ? '+' : '-'}${usd(pl)}</b>` +
+      (nf < pos.length ? ` · ${pos.length - nf} without a fair value` : '');
+  };
+  document.querySelectorAll('.head button[data-sort]').forEach(b => b.addEventListener('click', () => {
+    const k = b.dataset.sort;
+    sortDir = k === sortKey ? -sortDir : -1;
+    sortKey = k;
+    document.querySelectorAll('.head button[data-sort]').forEach(h => h.removeAttribute('aria-sort'));
+    b.setAttribute('aria-sort', sortDir > 0 ? 'ascending' : 'descending');
+    b.querySelector('.arr').textContent = sortDir > 0 ? '↑' : '↓';
+    moved = new Set();
+    render();
+  }));
+  const fetchAll = async () => {
+    let out = [], cursor = null;
+    for (let i = 0; i < 20; i++) {
+      const r = await fetch(`${D.data}/v2/positions?user=${D.wallet}&limit=500&filter_amount=0.1` + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''), { cache: 'no-store' });
+      if (!r.ok) throw new Error(`Polymarket answered ${r.status}`);
+      const d = await r.json();
+      out = out.concat(d.data || []);
+      cursor = d.pagination && d.pagination.next_cursor;
+      if (!cursor) break;
+    }
+    return out.filter(x => !x.redeemable);
+  };
+  const refresh = async () => {
+    btn.disabled = true; btn.classList.add('busy'); btn.classList.remove('err'); lbl.textContent = 'Refreshing…';
+    const before = new Map(pos.map(x => [x.token_id, x.e && x.e.value]));
+    try {
+      pos = await fetchAll();
+      moved = new Set(pos.filter(x => { const a = before.get(x.token_id); return a == null || Math.abs(econ(x).value - a) >= 0.005; }).map(x => x.token_id));
+      if (first) moved = new Set();  // the fetch on opening: no flashes for the moves since the build
+      first = false;
+      render();
+      const t = new Date().toLocaleTimeString('en-GB', { timeZone: 'Europe/Copenhagen', hour: '2-digit', minute: '2-digit' });
+      stamp.textContent = `Live at ${t}` + (moved.size ? `, ${moved.size} changed` : '') + ` · fair values from the build at __BUILT__`;
+      lbl.textContent = 'Refresh';
+    } catch (err) {
+      stamp.textContent = `Couldn't reach Polymarket (${err.message || 'no answer'}): positions from the build at __BUILT__`;
+      btn.classList.add('err'); lbl.textContent = 'Retry';
+    }
+    btn.disabled = false; btn.classList.remove('busy');
+  };
+  btn.addEventListener('click', refresh);
+  render();
+  refresh();
+})();
+</script>
+</body></html>
+'''
+
+
 # /pairs/ (pairs_page()): every cross-venue pair, drawn by its script from the data block (__DATA__) at the build's
 # prices, then at live ones: it refreshes once on opening and again on each click of Refresh. Kalshi's quotes come
 # through the site's own KALSHI_PROXY (a vercel.json rewrite: Kalshi's API sends browsers no CORS headers),
