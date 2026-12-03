@@ -247,9 +247,34 @@ Kalshi NO on `KXLUTNICKOUT-26SEP-27APR01` against 150 Polymarket YES on "Lutnick
 - **On the page.** In the Positions table the paired row has a "Pair: Kalshi NO 150 @ 0.61" badge, Fair reads "Pair",
   Rec, Hold vs sell, Per yr and $ edge are the pair's, and the line under it tells the pair in words. Value, 24h and the
   P/L chart still count only the Polymarket leg. Refresh redoes the Polymarket leg at live prices and keeps the Kalshi
-  leg's built sell price (Kalshi's API refuses browser requests: 403 with an Origin header). The Kalshi tab opens with
+  leg's built sell price (Kalshi's API sends browsers no CORS headers; the pairs page below gets round that through
+  the site's own `/kalshi-api/markets`). The Kalshi tab opens with
   "Your pairs" (both legs, cost, pays at least, locked, sell now, left, Rec), and a candidate pair you hold is tagged
   Held. `summary.json` has `pairs` and `kalshi_account`.
+
+### All pairs (`pair_list`, `pairs_page`, `/pairs/`)
+
+Since 3 Dec 2026 (Mads's request) every pair the scan finds has a page of its own, https://morningbrief.dorup.dk/pairs/,
+whether it pays or not, so the morning finds them and Refresh re-prices them during the day. The brief's top menu links
+it ("All pairs ↗"), and so does the Kalshi part.
+
+- **Which pairs.** `pair_list()` keeps `st['twinpairs']` (by Kalshi ticker): every scan twin whose review found the
+  rules `same`, `wider` or `narrower` (a `different` twin is no pair, and a twin not reviewed yet waits), plus the pairs
+  you hold. An entry keeps its first day and the last scan that matched it (`seen`), so a pair that drops out of one
+  morning's scan (its spread left the bars) stays, tagged "Last seen". It goes once the later of its two ends has
+  passed, `PAIRS_KEEP_DAYS` (30) after it was last seen, or when a review calls the rules different.
+- **The page.** `build` writes `site/pairs/index.html` with the pairs as a JSON block, at prices fetched during the build
+  (Kalshi's quotes, Polymarket's books, and each twin's YES token from Gamma). Its script works out, for each pair, both
+  ways round where the rules allow, at the best asks: each leg with its fee, the cost, return, yearly rate to the later
+  end and size (the smaller of the two best asks' sizes); the row shows the cheaper way and the other way's cost under it.
+  Sorted by Per yr; the heads sort, "Under $1 only" filters, a green edge marks the pairs that make `PAIR_MIN` and
+  `PAIR_ANN`, dim rows cost $1 or more.
+- **Refresh.** The page fetches both venues once on opening and again on each click: Polymarket's books from its CLOB,
+  Kalshi's quotes from the site's own `/kalshi-api/markets`. Kalshi's API sends browsers no CORS headers, so the
+  deployment's `vercel.json` (`deploy.VERCEL_JSON`, added to every deploy by `deploy.body()`; it isn't a file under
+  `site/` and `deep.pull_site()` skips it) rewrites that path to `https://api.elections.kalshi.com/trade-api/v2/markets`.
+  A deploy built some other way than `deploy.body()` must carry the same `vercel.json`, or the page falls back to the
+  build's Kalshi prices. Moved costs flash and show the change in cents.
 
 Claude Code caps WebSearch at 200 calls by default, shared by the main agent and every subagent, which the review
 outgrew (on 9 Nov 2026 the subagents ran out partway and later batches kept the previous day's values).

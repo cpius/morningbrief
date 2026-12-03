@@ -635,7 +635,9 @@ def top_menu():
     groups = [[('Summary', 'summary', None)] + ([('Profit/Loss', 'pnl', None)] if pnl_html else []) +
               [('Positions', 'hunt-positions', hunt.get('held')) if positions_in_hunt else ('Positions', 'positions', len(open_rows))],
               tabs]
-    tab = lambda label, to, n: f'<a href="#{to}">{html.escape(label)}{f"<span>{n}</span>" if n is not None else ""}</a>'
+    # a tab is a section of this page (#id) or a page of its own ('/pairs/')
+    tab = lambda label, to, n: (f'<a href="{to if to.startswith("/") else "#" + to}">{html.escape(label)}'
+                                f'{f"<span>{n}</span>" if n is not None else ""}</a>')
     sep = '<span class="sep" aria-hidden="true"></span>'
     return (f'<nav class="topnav" aria-label="Sections"><div class="tabs">'
             f'{sep.join("".join(tab(*t) for t in g) for g in groups if g)}</div>{button}</nav>')
@@ -749,7 +751,7 @@ NAV_JS = r"""<script>
   if (!nav) return;
   let links = [], targets = [], pinned = null, queued = false;  // pinned: the tab just clicked, lit until the reader scrolls
   const scan = () => {
-    links = [...nav.querySelectorAll('a')];
+    links = [...nav.querySelectorAll('a[href^="#"]')];  // a tab to another page (All pairs) is never lit
     targets = links.map(a => document.getElementById(a.hash.slice(1)));
   };
   scan();
