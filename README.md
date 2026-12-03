@@ -285,8 +285,8 @@ each Avg → Now sits the book's fair value for the side held (`pick['fair']`, g
 its reasoning and date on hover. No Sell or share buttons. `build` writes `site/positions/index.html` with the build's
 positions and the fair value of every pick; the page fetches the positions again from the Data API (it allows any
 origin) on opening and on Refresh, so the fair values are the morning's and the prices live. The brief's top menu links
-it ("Polymarket view ↗") whenever the page exists. The brief's own Positions table has been drawn the same way since
-the same evening (below), so this page is the stand-alone copy.
+it as "Polymarket view ↗" until 4 Dec 2026, when Mads had the tab removed: the brief's own Positions table is drawn
+the same way since 3 Dec (below), so this page is the stand-alone copy, still built at /positions/.
 
 Claude Code caps WebSearch at 200 calls by default, shared by the main agent and every subagent, which the review
 outgrew (on 9 Nov 2026 the subagents ran out partway and later batches kept the previous day's values).
@@ -321,7 +321,7 @@ brief's group of the menu): it opens the section, above the hunt, inside `#hunt-
 Value and 24h columns, the "Why it moved" notes and the footer's totals (see refresh.py above). Since 3 Dec 2026 (Mads's
 request) it is drawn as Polymarket's own positions list, in Polymarket's colours (its dark theme; a light one of ours in
 the brief's light theme): market image, side at the average price and shares, Avg → Now with my fair value under it
-(green above the price, red below), Traded (shares × average), To win, Value with P/L against shares × average; then
+(green above the price, red below; under a red one the best bid for your side), Traded (shares × average), To win, Value with P/L against shares × average; then
 24H (refresh.py's chart and the day's change) and Rec, with the Rec filter above it. Every position has a details row
 under it (`tr.more`, hidden until the row or its ▾ is clicked) with its badges, the hunt's figures (Bid, Fair, Hold vs
 sell, Per yr, $ edge, Smart $), my reasoning and any "Why it moved" note (the 24H cell says "Why it moved ▾" when there

@@ -288,7 +288,6 @@ no_book = len(open_rows) - len(priced)
 HUNT = os.path.join(HERE, 'site', 'hunt', 'summary.json')  # written by hunt/hunt.py build ...
 HUNT_SECTION = os.path.join(HERE, 'hunt', 'work', 'section.html')  # ... with the page's Mispricing hunt section ...
 HUNT_NAV = os.path.join(HERE, 'hunt', 'work', 'nav.json')  # ... and its tabs and Refresh button for the top menu
-POSITIONS_PAGE = os.path.join(HERE, 'site', 'positions', 'index.html')  # ... and /positions/, Polymarket's list with fair values
 
 
 def load_hunt():
@@ -642,10 +641,9 @@ def top_menu():
     and NAV_JS lights the tab of the section being read."""
     tabs, button = hunt_nav()
     groups = [[('Summary', 'summary', None)] + ([('Profit/Loss', 'pnl', None)] if pnl_html else []) +
-              [('Positions', 'hunt-positions', hunt.get('held')) if positions_in_hunt else ('Positions', 'positions', len(open_rows))] +
-              ([('Polymarket view ↗', '/positions/', None)] if os.path.exists(POSITIONS_PAGE) else []),
+              [('Positions', 'hunt-positions', hunt.get('held')) if positions_in_hunt else ('Positions', 'positions', len(open_rows))],
               tabs]
-    # a tab is a section of this page (#id) or a page of its own ('/pairs/', '/positions/')
+    # a tab is a section of this page (#id) or a page of its own ('/pairs/')
     tab = lambda label, to, n: (f'<a href="{to if to.startswith("/") else "#" + to}">{html.escape(label)}'
                                 f'{f"<span>{n}</span>" if n is not None else ""}</a>')
     sep = '<span class="sep" aria-hidden="true"></span>'
