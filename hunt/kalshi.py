@@ -40,7 +40,18 @@ MATCH_SCORE = 0.5     # ... their words other than the outcome's overlap at leas
 SUBJECT_COVER = 0.8   # ... and the outcome's own words (a name) appear on the other side
 
 
-def get(url, tries=4, timeout=30):
+def backoff(e, i):
+    """Seconds to wait before retry i+1 after HTTPError e. A 429 (rate limit) waits what its Retry-After header asks,
+    else 5, 10, 20, 40, 60 s: on 2 Dec 2026 the old 2+4+6 s gave up and the whole day's review ran without Kalshi."""
+    if e.code != 429:
+        return 1 + i
+    try:
+        return min(120.0, max(1.0, float(e.headers.get('Retry-After'))))
+    except (TypeError, ValueError, AttributeError):
+        return min(60, 5 * 2 ** i)
+
+
+def get(url, tries=6, timeout=30):
     for i in range(tries):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
@@ -48,7 +59,7 @@ def get(url, tries=4, timeout=30):
         except urllib.error.HTTPError as e:
             if e.code in (400, 404) or i == tries - 1:
                 raise
-            time.sleep(2 * (i + 1) if e.code == 429 else 1 + i)
+            time.sleep(backoff(e, i))
         except Exception:
             if i == tries - 1:
                 raise
@@ -340,7 +351,7 @@ def sign(seed, msg):
     return _ED25519[0].from_private_bytes(seed).sign(msg)
 
 
-def private_get(path, creds, tries=3):
+def private_get(path, creds, tries=5):
     """A signed GET of the account's own data: `path` from /trade-api/v2 on, query string included."""
     kid, seed = creds
     full = '/trade-api/v2' + path
@@ -356,7 +367,7 @@ def private_get(path, creds, tries=3):
         except urllib.error.HTTPError as e:
             if e.code in (400, 401, 403, 404) or i == tries - 1:
                 raise
-            time.sleep(2 * (i + 1))
+            time.sleep(backoff(e, i) if e.code == 429 else 2 * (i + 1))
 
 
 def portfolio(creds):
