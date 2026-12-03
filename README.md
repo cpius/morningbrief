@@ -150,6 +150,18 @@ return × 365 / days (simple, with days counted as at least 14), so a small edge
 that takes years. The main list is 30% a year and up, the appendix 10–30%. Picks added today open the main list
 whatever their rate (slower ones included, sorted by rate among themselves) and fall into place the next day.
 
+Since 4 Dec 2026 (Mads's request) Picks and Slower picks are drawn as the Positions table is (below), in the same
+Polymarket colours: market image (Gamma's, `icon` on each pick: `reprice()` keeps it and `fill_icons()` in `build`
+fetches the missing ones, the event's when the market has none), name, side and badges; Ask in cents with its "was"
+line, my fair value under it (green above the ask) and the best bid; Per yr with the return to resolution and the
+date; **Edge/σ**; Smart $; Depth; Rec. Edge/σ is the bet's edge per unit of risk held to resolution,
+(fair − ask) ÷ √(fair × (1 − fair)), its Sharpe ratio, which the stake doesn't change (`edge_sigma()`): green from 0.4,
+red under 0.2, with σ (the return's standard deviation per dollar, √(fair × (1 − fair)) ÷ ask) under it. A 0.07 ask on a
+0.12 fair is 0.15 with σ 464%; a 0.65 ask on a 0.84 fair is 0.52 with σ 57%. Per yr, Edge/σ, Smart $ and Depth sort a
+list (`SORT_JS`); it opens in the build's order. A click on a row opens its details row: the fair value and its change,
+the resolution date, the chance of losing the stake at my fair value, and my reasoning. A Refresh redraws Ask, Per yr,
+Edge/σ, Depth and Rec from the books (`REFRESH_JS`'s `pick()`).
+
     python3 hunt/hunt.py pull     # book from the live site's /hunt/state.json, else hunt/seed.json
     python3 hunt/hunt.py scan     # reprice, sweep ~64 tags; prints RESOLVED/REVIEW lines, writes hunt/work/candidates.txt
                                   # (every candidate event, new ones marked) and the full review's batches
