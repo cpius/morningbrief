@@ -550,25 +550,32 @@ def price(p):
     return f'{p:.3g}'  # as the hunt writes prices
 
 
+def pm_pl(pl, base):
+    """A P/L as Polymarket's positions list writes it: +$45.20 (1.65%), -$0.57 (0.07%)."""
+    return f"{'+' if round(pl, 2) >= 0 else '-'}${abs(pl):,.2f} ({abs(pl / base * 100) if base else 0:.2f}%)"
+
+
 def value_cell(r):
-    """The Positions table's Value: the position at Polymarket's mid, the P/L, and what it cost."""
-    return (f'<td class="num" data-k="Value" data-v="{r["value"]:.2f}"><b>{usd(r["value"])}</b>'
-            f'<div class="sub {tone(r["pnl"])}">{usd(r["pnl"], True)} ({r["pct"]:+.1f}%)</div>'
-            f'<div class="sub">cost {usd(r["traded"])}</div></td>')
+    """The Positions list's Value: the position at Polymarket's mid and its P/L against shares × average price, as
+    Polymarket's own list shows them (REFRESH_JS redoes it after a refresh)."""
+    base = r['size'] * r['avg']
+    pl = r['value'] - base
+    return (f'<td class="num c-val" data-k="Value" data-v="{r["value"]:.2f}"><b>{usd(r["value"])}</b>'
+            f'<div class="sub {tone(pl)}">{pm_pl(pl, base)}</div></td>')
 
 
-def d24_cell(r):
-    """The Positions table's 24h: the change in value net of the day's trades, the price chart and the move."""
+def d24_cell(r, why=False):
+    """The Positions list's 24H: the price chart, the change in value net of the day's trades and the move in cents,
+    any trades of the day, and a pointer to the "Why it moved" note in the row's details when there is one."""
     f, dc = r['flows'], r['move']
-    p24 = r['p24'] if r['p24'] is not None else r['now']
     move = f"{'+' if dc > 0.05 else '−' if dc < -0.05 else '±'}{abs(dc):.1f}¢"
     notes = [f"bought {f['buy_sh']:,.0f} in last 24h"] if f['buy_sh'] else []
     if f['sell_sh']:
         notes.append(f"sold {f['sell_sh']:,.0f} in last 24h")
-    return (f'<td class="num d24" data-k="24h" data-v="{r["d24"]:.2f}">{spark(r["series"], r["now"], r["p24"])}'
-            f'<b class="{tone(r["d24"])}">{usd(r["d24"], True)}</b>'
-            f'<div class="sub">{price(p24)} → {price(r["now"])}</div><div class="sub {tone(dc)}">{move}</div>'
-            + ''.join(f'<div class="d24-note">{n}</div>' for n in notes) + '</td>')
+    return (f'<td class="d24" data-k="24h" data-v="{r["d24"]:.2f}">{spark(r["series"], r["now"], r["p24"])}'
+            f'<div class="d24-l"><b class="{tone(r["d24"])}">{usd(r["d24"], True)}</b><span class="mv {tone(dc)}">{move}</span></div>'
+            + ''.join(f'<div class="d24-note">{n}</div>' for n in notes)
+            + ('<div class="pm-why">Why it moved ▾</div>' if why else '') + '</td>')
 
 
 def fill_positions(section):
@@ -585,7 +592,7 @@ def fill_positions(section):
         if not r:
             missing.add(m.group(2))
             return m.group(0)
-        return value_cell(r) if m.group(1) == 'value' else d24_cell(r)
+        return value_cell(r) if m.group(1) == 'value' else d24_cell(r, bool(why_box(r)))
 
     def note(m):  # in the row under the position (more_row)
         r = rows.get(m.group(1))
@@ -597,11 +604,12 @@ def fill_positions(section):
                 if box else '')
 
     no_bid = f'<div class="sub down">{usd(unsold_value)} finds no bid</div>' if short_rows else ''
-    foot = dict(traded=f'<b>{usd(tot_cost)}</b><div class="sub">traded</div>',
-                value=f'<b>{usd(tot_value)}</b><div class="sub {tone(tot_pnl)}">{usd(tot_pnl, True)}</div>',
+    pm_base = sum(r['size'] * r['avg'] for r in open_rows)  # Traded as Polymarket's list counts it: shares × average
+    foot = dict(traded=f'<b>{usd(pm_base)}</b>',
+                value=f'<b>{usd(tot_value)}</b><div class="sub {tone(tot_value - pm_base)}">{pm_pl(tot_value - pm_base, pm_base)}</div>',
                 sell=(f'<b>{usd(tot_sell)}</b><div class="sub">sell now</div>'
                       f'<div class="sub {tone(sell_gap)}">{usd(sell_gap, True)} below the mid</div>{no_bid}'),
-                d24=f'<b class="{tone(tot_d24)}">{usd(tot_d24, True)}</b><div class="sub">open positions</div>')
+                d24=f'<b class="{tone(tot_d24)}">{usd(tot_d24, True)}</b><div class="sub">24 hours</div>')
     section = re.sub(r'<td [^>]*data-pos="(value|d24):(\d+)"[^>]*>.*?</td>', cell, section, flags=re.S)
     section = re.sub(r'<!--pos:why:(\d+)-->', note, section)
     section = re.sub(r'<!--pos:whyrow:(\d+):(\d+)-->', note_row, section)
@@ -818,7 +826,7 @@ own_table = f'''<div class="table-box" id="positions">
 page = f'''<title>Nothing Ever Happens Book</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=IBM+Plex+Mono:wght@400;500;600&family=Schibsted+Grotesk:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&family=Schibsted+Grotesk:wght@400;500;600&display=swap">
 <style>
 :root {{
   --ground: #F3F5F9;

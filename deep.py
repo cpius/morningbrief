@@ -602,9 +602,11 @@ LIST_JS = r"""<script id="deep-js">
     for (const d of [...dives].reverse())  // oldest first, so an asset ends up with its newest dive
       for (const mk of d.markets || []) if (mk.asset) byAsset.set(String(mk.asset), [d, mk]);
     for (const tr of document.querySelectorAll('#hunt-held-table tr[data-token]')) {
-      const meta = tr.querySelector('td.mkt .meta');
+      // the badges sit in the position's details row (tr.more) since the table became Polymarket's list (3 Dec 2026)
+      const w = tr.nextElementSibling, more = w && w.classList.contains('more') ? w : null;
+      const meta = tr.querySelector('td.mkt .meta') || (more && more.querySelector('.meta'));
       if (!meta) continue;
-      const a = tr.querySelector('td.mkt > a'), m = a && /^https:\/\/polymarket\.com\/event\/([^"\/?#]+)/.exec(a.getAttribute('href') || '');
+      const a = tr.querySelector('td.mkt a'), m = a && /^https:\/\/polymarket\.com\/event\/([^"\/?#]+)/.exec(a.getAttribute('href') || '');
       const ev = m && byEvent.get(m[1]), hit = byAsset.get(tr.dataset.token) || (ev && [ev, {}]);
       const old = meta.querySelector('a.deep');
       if (!hit) { if (old) old.remove(); continue; }
@@ -626,10 +628,13 @@ ROW = re.compile(r'(<td class="mkt"><a href="https://polymarket\.com/event/([^"]
 OWN_TABLE = re.compile(r'<div class="table-box" id="positions">.*?</table>', re.S)  # refresh.py's own positions table
 # The hunt's Positions table (hunt.py's held_row_html), the page's positions table since 28 Nov 2026: its rows carry the
 # token, and the chip goes at the end of the position's badges.
-HELD_TABLE = re.compile(r'<table class="hunt" id="hunt-held-table">.*?</table>', re.S)
+HELD_TABLE = re.compile(r'<table class="[^"]*" id="hunt-held-table">.*?</table>', re.S)
 HELD_ROW = re.compile(r'(<tr data-token="(\d+)"[^>]*>\s*<td class="n">\d*</td>\s*<td class="mkt">'
                       r'<a href="(?:https://polymarket\.com/event/([^"/?#]+))?[^"]*">[^<]*</a>'
                       r'<div class="meta">(?:(?!</div>).)*?)(</div>)', re.S)
+# Since 3 Dec 2026 the table is Polymarket's list and a position's badges sit in its details row, which carries the
+# token and the event: the chip goes at the end of those badges.
+HELD_MORE = re.compile(r'(<tr class="more" data-for="(\d+)" data-event="([^"]*)"[^>]*>.*?<div class="meta">(?:(?!</div>).)*?)(</div>)', re.S)
 FOOT = '<footer class="page-foot">'
 TABS = re.compile(r'(<nav class="topnav"[^>]*><div class="tabs">.*?)(</div>)', re.S)  # the top menu's tabs
 
@@ -680,7 +685,7 @@ def link_brief(page, index):
         return f'{m.group(1)}{link(*hit)}{m.group(4)}'
 
     page = OWN_TABLE.sub(lambda t: ROW.sub(chip, t.group(0)), page)
-    page = HELD_TABLE.sub(lambda t: HELD_ROW.sub(held_chip, t.group(0)), page)
+    page = HELD_TABLE.sub(lambda t: HELD_MORE.sub(held_chip, HELD_ROW.sub(held_chip, t.group(0))), page)
     items = ''.join(
         f'<li data-ts="{d["ts"]}"><span class="li-title"><a href="{html.escape(d["page"])}">{html.escape(d["title"])}</a>'
         f'<span class="faint">{when(d["ts"])}</span></span>'
