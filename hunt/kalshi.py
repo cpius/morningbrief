@@ -320,12 +320,24 @@ def _sign_py(seed, msg):
     return R + int.to_bytes((r + k * a) % _L, 32, 'little')
 
 
+_ED25519 = []  # [Ed25519PrivateKey or None] once the first sign() has tried the cryptography package
+
+
 def sign(seed, msg):
-    try:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-        return Ed25519PrivateKey.from_private_bytes(seed).sign(msg)
-    except ImportError:
+    """Ed25519 signature of msg, by the cryptography package when it loads, else by _sign_py (RFC 8032, same bytes).
+    The cloud routine's system copy of cryptography is broken: importing it raises pyo3's PanicException, which derives
+    from BaseException, not Exception (3 Dec 2026 scan crash). So any import failure falls back, and only once."""
+    if not _ED25519:
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:
+            Ed25519PrivateKey = None
+        _ED25519.append(Ed25519PrivateKey)
+    if _ED25519[0] is None:
         return _sign_py(seed, msg)
+    return _ED25519[0].from_private_bytes(seed).sign(msg)
 
 
 def private_get(path, creds, tries=3):
