@@ -2290,7 +2290,7 @@ def held_row_html(i, p, h):
     dl = ''.join(f'<div><dt>{k}</dt><dd data-k="{k}">{v}</dd></div>' for k, v in figs)
     return f'''<tr {live_attrs(p)} data-size="{d['size']}" data-avg="{d['avg']}" data-sell="{sv(h and h['sell'])}" data-i="{i}" data-word="{esc(word)}">
   <td class="mkt"><div class="pm-m">{img}<div class="pm-t"><a href="{esc(p['url'])}" title="{esc(title)}">{esc(title)}</a><div class="pm-sub"><span class="pmb {p['side'].lower()}"><span class="side">{esc(word)}</span> <span class="pmb-avg">{pm_cents(d['avg'])}</span></span><span data-k="Held">{d['size']:,.1f} shares</span></div></div></div></td>
-  <td class="pm-an" data-k="Now">{pm_now(d['avg'], now, None if pr else p.get('fair'), word, bool(pr))}</td>
+  <td class="pm-an" data-k="Now">{pm_now(d['avg'], now, None if pr else p.get('fair'), word, bool(pr), p.get('bid'))}</td>
   <td class="num c-traded" data-k="Traded" data-v="{sv(traded)}">{pm_usd(traded)}</td>
   <td class="num c-towin" data-k="To win" data-v="{sv(d['size'])}">{pm_usd(d['size'])}</td>
   {pos_cell('value', tok)}
@@ -2312,9 +2312,10 @@ def pm_usd(x):
     return f'${abs(x):,.2f}'
 
 
-def pm_now(avg, now, fair, word, pair=False):
+def pm_now(avg, now, fair, word, pair=False, bid=None):
     """The Positions list's Avg → Now cell: your average price, Polymarket's price now, and under them my fair value for
-    your side, green when it is above the price and red when below (PM_JS's nowCell() redoes it after a refresh)."""
+    your side, green when it is above the price and red when below; under a red one, the best bid for your side (Mads's
+    request, 4 Dec 2026). REFRESH_JS's face() and pmBid() redo it after a refresh."""
     top = f'{pm_cents(avg)} <span class="to">→</span> <b>{pm_cents(now) if now is not None else "–"}</b>'
     if pair:
         return top + '<div class="pm-fair flat" title="Hedged on Kalshi: Rec and the hold-vs-sell figures are the pair\'s">Pair</div>'
@@ -2324,7 +2325,16 @@ def pm_now(avg, now, fair, word, pair=False):
     cls = 'flat' if abs(d) < 0.0005 else 'up' if d > 0 else 'down'
     tip = (f'My fair value for {word}: {pm_cents(fair)}' +
            (f', {"+" if d >= 0 else "−"}{abs(d) * 100:.1f}¢ against the price now' if now is not None else ''))
-    return top + f'<div class="pm-fair {cls}" title="{esc(tip)}"><span class="k">Fair</span> {pm_cents(fair)}</div>'
+    out = top + f'<div class="pm-fair {cls}" title="{esc(tip)}"><span class="k">Fair</span> {pm_cents(fair)}</div>'
+    if cls == 'down' and bid:
+        out += pm_bid(bid)
+    return out
+
+
+def pm_bid(bid):
+    """The best bid under a red fair value (REFRESH_JS's pmBid() writes the same)."""
+    return (f'<div class="pm-bid" title="The best bid for your side now: what your first shares would sell at">'
+            f'<span class="k">Bid</span> {pm_cents(bid)}</div>')
 
 
 # The Positions table's parts that come from the brief's refresh.py, which fills them in when it puts this section on the
@@ -2746,7 +2756,8 @@ def render(st, main, extra, noask, held, kl=None):
   #hunt-held-table td.pm-an b, #hunt-held-table td.c-val b {{ color: var(--pm-ink); font-weight: 500; }}
   #hunt-held-table td.pm-an .to {{ margin: 0 1px; }}
   .pm-fair {{ margin-top: 5px; font-size: 13.5px; font-weight: 500; cursor: help; }}
-  .pm-fair .k {{ color: var(--pm-faint); font-weight: 400; }}
+  .pm-fair .k, .pm-bid .k {{ color: var(--pm-faint); font-weight: 400; }}
+  .pm-bid {{ margin-top: 2px; font-size: 13.5px; font-weight: 500; color: var(--pm-ink); cursor: help; }}
   #hunt-held-table .up {{ color: var(--pm-up); }} #hunt-held-table .down {{ color: var(--pm-down); }}
   #hunt-held-table .flat {{ color: var(--pm-muted); }}
   #hunt-held-table td.c-val b {{ display: block; font-size: 16px; }}
@@ -3686,6 +3697,7 @@ REFRESH_JS = r"""
   };
   const held = (tr, b) => {  // an open position: what selling into the bids gives up
     const size = +tr.dataset.size, s = sellAt(b, size);
+    pmBid(tr, b);
     quoteCell(tr, 'Bid', b.bid, parseFloat(tr.dataset.bid), (n, t) => n > t, 'no buyers now', b.ask, 'ask');
     if (s && size > 0 && (b.bid - s.price >= 0.005 || s.sold < size - 0.5)) {  // as held_row_html(): half a cent under the bid, or shares left
       const short = size - s.sold;
@@ -3755,14 +3767,26 @@ REFRESH_JS = r"""
       f.className = 'pm-fair ' + (Math.abs(d) < 5e-4 ? 'flat' : d > 0 ? 'up' : 'down');
       f.title = `My fair value for ${tr.dataset.word || 'your side'}: ${pmCents(+fair)}, ${d >= 0 ? '+' : '−'}${Math.abs(d * 100).toFixed(1)}¢ against the price now`;
     }
-    const now = cell(tr, 'Now');
-    if (now) now.innerHTML = `${pmCents(p.avg)} <span class="to">→</span> <b>${pmCents(p.cur)}</b>${f ? f.outerHTML : ''}`;
+    const now = cell(tr, 'Now'), bid = now && now.querySelector('.pm-bid');
+    if (now) now.innerHTML = `${pmCents(p.avg)} <span class="to">→</span> <b>${pmCents(p.cur)}</b>${f ? f.outerHTML : ''}${bid ? bid.outerHTML : ''}`;
     put(cell(tr, 'Traded'), pmUsd(base)); setV(cell(tr, 'Traded'), base);
     put(cell(tr, 'To win'), pmUsd(p.size)); setV(cell(tr, 'To win'), p.size);
     const tone = Math.round(pl * 100) > 0 ? 'up' : Math.round(pl * 100) < 0 ? 'down' : 'flat';
     put(cell(tr, 'Value'), `<b>${pmUsd(value)}</b><div class="sub ${tone}">${pl >= -0.005 ? '+' : '-'}${pmUsd(pl)} ` +
                            `(${base ? Math.abs(pl / base * 100).toFixed(2) : '0.00'}%)</div>`);
     setV(cell(tr, 'Value'), value);
+  };
+  // under a red fair value (the price now above it), the best bid for your side, from the book now; none otherwise
+  const pmBid = (tr, b) => {
+    const now = cell(tr, 'Now'), f = now && now.querySelector('.pm-fair');
+    if (!f) return;
+    let el = now.querySelector('.pm-bid');
+    if (!f.classList.contains('down') || b.bid == null) { if (el) el.remove(); return; }
+    if (!el) {
+      el = Object.assign(document.createElement('div'), { className: 'pm-bid', title: 'The best bid for your side now: what your first shares would sell at' });
+      f.after(el);
+    }
+    el.innerHTML = `<span class="k">Bid</span> ${pmCents(b.bid)}`;
   };
   const markHeld = (tr, p) => {  // a row as the wallet holds it now: the "$36 @ 0.30" badge on a pick, the shares on a position
     tr.dataset.held = p ? '1' : '0';
