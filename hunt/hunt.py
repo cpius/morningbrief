@@ -81,6 +81,7 @@ SEED = os.path.join(HERE, 'seed.json')
 SEED_WALLETS = os.path.join(HERE, 'seed-wallets.json')
 UPDATES = os.path.join(HERE, 'updates.json')  # fair values revised outside the routine (deep dives), applied once by pull; an entry with "add" queues a new pick
 SITE = os.path.join(ROOT, 'site', 'hunt')
+PAIRS_SITE = os.path.join(ROOT, 'site', 'pairs')  # /pairs/: every cross-venue pair found, with live prices on Refresh
 SECTION = os.path.join(WORK, 'section.html')  # the brief's Mispricing hunt section; refresh.py puts it on the page ...
 NAV = os.path.join(WORK, 'nav.json')  # ... and the hunt's tabs and Refresh button in the page's top menu
 LIVE = 'https://nothing-ever-happens-book.vercel.app/hunt/'
@@ -108,6 +109,8 @@ PAIR_MIN = 0.01         # a cross-venue pair must make at least this much to res
 PAIR_ANN = 0.10         # ... and this much a year
 KALSHI_SHOW = 40        # the Kalshi part lists at most this many Kalshi picks
 CHEAPER_MIN = 0.01      # a book pick is "cheaper on Kalshi" from this much a share less, fees included
+PAIRS_KEEP_DAYS = 30    # the pairs page keeps a pair this long after a scan last matched it
+KALSHI_PROXY = '/kalshi-api/markets'  # the site forwards this to Kalshi's /markets (deploy.VERCEL_JSON) for the pairs page
 SMART_PNL = 50_000      # all-time PnL that counts as smart money
 SMART_MIN_USD = 300     # hide the smart-money share below this much smart money
 WALLET_TTL_DAYS = 30
@@ -1472,6 +1475,154 @@ def cmd_pair(a):
           + ('' if k else '; no Kalshi position read for it yet'))
 
 
+# ---------------------------------------------------------------- the pairs page (/pairs/)
+
+def pair_list(st):
+    """Every cross-venue pair found so far, attractive or not: st['twinpairs'], by Kalshi ticker, updated from the last
+    scan's twins (kalshi.match()) and their reviews. A twin is a pair when its review found the rules the same, or one
+    YES wider than the other ('different' is no pair; a twin not reviewed yet waits). Pairs you hold (st['pairs']) are
+    always in. An entry keeps its first day and the last scan that matched it (seen); it goes once the later of its two
+    ends has passed, PAIRS_KEEP_DAYS after it was last seen, or when a review of it says the rules differ. The scan's
+    prices stay with it, for when the live ones can't be had."""
+    reg = st.setdefault('twinpairs', {})
+    K = st.get('kalshi') or {}
+    ks, tws, reviews = K.get('markets') or {}, K.get('twins') or {}, st.get('reviews') or {}
+    day = K.get('day') or str(TODAY)
+    for kid, k in ks.items():
+        pid, r = k.get('twin'), reviews.get(kid) or {}
+        t = tws.get(pid)
+        if not t:
+            continue
+        old = reg.get(k['ticker'])
+        if old and old['pid'] != pid:  # matched to another Polymarket market this time
+            old = None
+        rel = r.get('twin')
+        if rel not in REL_TEXT:
+            if rel == 'different' and old:
+                del reg[k['ticker']]
+            continue
+        reg[k['ticker']] = dict(
+            old or {}, ticker=k['ticker'], kname=k['name'], kurl=k['url'], kend=k['end'], mult=k.get('mult', 1.0),
+            pid=pid, pname=t['q'], purl=t['url'], pend=t['end'], fee=t.get('fee'), rel=rel,
+            checked=bool(r.get('checked')), rejected=r.get('rejected'), why=r.get('why'), rday=r.get('day'),
+            first=(old or {}).get('first') or day, seen=day,
+            kq={x: k.get(x) for x in ('yes_bid', 'yes_ask', 'no_bid', 'no_ask')}, pq=dict(bid=t['bid'], ask=t['ask']))
+    picks = {p['id']: p for p in st['picks']}
+    for tk, h in (st.get('pairs') or {}).items():
+        p, e = picks.get(h['pid']), reg.get(tk)
+        if e and e['pid'] == h['pid']:
+            continue
+        if not p or not h.get('kname'):
+            continue
+        reg[tk] = dict(ticker=tk, kname=h['kname'], kurl=h.get('kurl') or kalshi.WEB, kend=h.get('kend') or p['end'],
+                       mult=(ks.get('K:' + tk) or {}).get('mult', 1.0), pid=h['pid'], pname=p['name'], purl=p['url'],
+                       pend=p['end'], fee=p.get('fee'), rel=h['rel'], checked=True, rejected=None, why=h.get('why'),
+                       rday=(h.get('at') or '')[:10], first=(h.get('at') or day)[:10], seen=day, kq={}, pq={})
+    old = str(TODAY - datetime.timedelta(days=PAIRS_KEEP_DAYS))
+    for tk, e in list(reg.items()):
+        held = tk in (st.get('pairs') or {})
+        if max(e['kend'] or '', e['pend'] or '') < str(TODAY) or (e['seen'] < old and not held):
+            del reg[tk]
+        else:
+            e['held'] = held
+    return reg
+
+
+def poly_books(tokens):
+    """Polymarket's best bid and ask with their sizes, for some tokens: {token: dict(bid, ask, bid_size, ask_size)}."""
+    out = {}
+    for i in range(0, len(tokens), 100):
+        body = json.dumps([{'token_id': t} for t in tokens[i:i + 100]]).encode()
+        req = urllib.request.Request(f'{CLOB}/books', data=body, headers={**UA, 'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            for b in json.loads(r.read()):
+                bids = sorted(((float(x['price']), float(x['size'])) for x in b.get('bids') or []), reverse=True)
+                asks = sorted((float(x['price']), float(x['size'])) for x in b.get('asks') or [])
+                out[b['asset_id']] = dict(bid=bids[0][0] if bids else None, bid_size=bids[0][1] if bids else None,
+                                          ask=asks[0][0] if asks else None, ask_size=asks[0][1] if asks else None)
+    return out
+
+
+def pair_cost(e):
+    """The cheaper way round of pair e at its quotes (e['kq'], e['pq']): (cost with both fees, Kalshi side), or None
+    where neither way has an ask on both legs. Same rules pair either way; a wider YES pairs with the other's NO."""
+    k, p, best = e.get('kq') or {}, e.get('pq') or {}, None
+    ways = []
+    if e['rel'] in ('same', 'wider'):
+        ways.append(('YES', k.get('yes_ask'), 1 - p['bid'] if p.get('bid') else None))
+    if e['rel'] in ('same', 'narrower'):
+        ways.append(('NO', k.get('no_ask') or (1 - k['yes_bid'] if k.get('yes_bid') else None), p.get('ask')))
+    for side, ka, pa in ways:
+        if ka and pa and 0 < ka < 1 and 0 < pa < 1:
+            c = kalshi.cost(ka, e.get('mult') or 1) + poly_cost(pa, e.get('fee'))
+            if best is None or c < best[0]:
+                best = (c, side)
+    return best
+
+
+def favicon():
+    """The brief's favicon (favicon.py, next to refresh.py), or none."""
+    if ROOT not in sys.path:
+        sys.path.append(ROOT)
+    try:
+        from favicon import FAVICON
+        return FAVICON
+    except ImportError:
+        return ''
+
+
+def pairs_page(st):
+    """site/pairs/index.html: every pair in pair_list() with both legs' prices, what the pair costs with both fees, its
+    return and yearly rate, and how many pairs the best asks hold. Built at live prices; the page's Refresh fetches
+    them again (Kalshi through the site's own /kalshi-api/markets, which vercel.json forwards to Kalshi: its API sends
+    browsers no CORS headers). Returns the pairs."""
+    reg = pair_list(st)
+    if not reg:
+        return reg
+    try:
+        live = kalshi.quotes(list(reg))
+        for tk, e in reg.items():
+            if tk in live:
+                e['kq'] = live[tk]
+    except Exception as ex:
+        print(f"pairs: Kalshi prices unavailable ({ex!r}); the page opens with the scan's")
+    try:
+        need = sorted({e['pid'] for e in reg.values()})
+        gm = {}
+        for i in range(0, len(need), 40):
+            for m in get(f"{GAMMA}/markets?limit=50&" + '&'.join(f'id={x}' for x in need[i:i + 40])) or []:
+                gm[m['id']] = m
+        for e in reg.values():
+            m = gm.get(e['pid'])
+            if not m:
+                continue
+            outs, toks = json.loads(m.get('outcomes') or '[]'), json.loads(m.get('clobTokenIds') or '[]')
+            if len(toks) == 2:
+                e['tok'] = toks[outs.index('Yes')] if 'Yes' in outs else toks[0]  # the YES token
+            e['pclosed'] = bool(m.get('closed'))
+        bk = poly_books(sorted({e['tok'] for e in reg.values() if e.get('tok')}))
+        for e in reg.values():
+            if e.get('tok') in bk:
+                e['pq'] = bk[e['tok']]
+    except Exception as ex:
+        print(f"pairs: Polymarket prices unavailable ({ex!r}); the page opens with the scan's")
+    rows = sorted(reg.values(), key=lambda e: ((pair_cost(e) or (9,))[0], e['ticker']))
+    data = dict(at=at_now(), day=str(TODAY), taker=kalshi.TAKER, min_tot=PAIR_MIN, min_ann=PAIR_ANN, rel_text=REL_TEXT,
+                min_days=ANN_MIN_DAYS, proxy=KALSHI_PROXY, pairs=rows)
+    os.makedirs(PAIRS_SITE, exist_ok=True)
+    blob = json.dumps(data, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
+    with open(os.path.join(PAIRS_SITE, 'index.html'), 'w') as fh:
+        fh.write(PAIRS_HTML.replace('__ICON__', favicon()).replace('__BUILT__', f'{NOW:%-d %b %H:%M}')
+                 .replace('__DATA__', blob))
+    under = [e for e in rows if (pair_cost(e) or (9,))[0] < 1]
+    print(f"pairs page (site/pairs/index.html): {len(rows)} pairs, {len(under)} under $1 at build prices, "
+          f"{sum(1 for e in rows if e.get('held'))} held, {sum(1 for e in rows if e['first'] == str(TODAY))} new today")
+    for e in under[:5]:
+        c, side = pair_cost(e)
+        print(f"  pair {c:.3f} Kalshi {side} ({e['rel']})  {e['kname']}")
+    return reg
+
+
 # ---------------------------------------------------------------- smart money
 
 _lock, _last = threading.Lock(), [0.0]
@@ -1651,6 +1802,10 @@ def cmd_build(a):
     except Exception as e:
         print(f'warning: Kalshi part left out: {e!r}')
         kl = None
+    try:  # /pairs/: every pair found, at live prices; never a reason for the build to fail
+        pairs_page(st)
+    except Exception as e:
+        print(f'warning: pairs page left out: {e!r}')
 
     os.makedirs(SITE, exist_ok=True)
     os.makedirs(WORK, exist_ok=True)
@@ -2224,10 +2379,11 @@ def mine_html(mine):
             f'<th>Left</th><th class="rec">Rec</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
 
 
-def kalshi_html(kl, mine=()):
+def kalshi_html(kl, mine=(), npairs=0):
     """The hunt's Kalshi part (kalshi_now()): your own pairs (mine_html), cross-venue pairs, Kalshi picks, and book
     picks cheaper on Kalshi. Its rows carry no data-token, so the page's Refresh (Polymarket's books) leaves them as
-    built. Without Kalshi data (kl None) it shows only your pairs, if any."""
+    built; the pairs page (pairs_page(), npairs pairs, 0 when it wasn't built) has every pair at live prices. Without
+    Kalshi data (kl None) it shows only your pairs, if any."""
     if not kl:
         return (f'<section id="hunt-kalshi" class="kalshi"><h3>Kalshi: {len(mine)} pair{"s" if len(mine) != 1 else ""} '
                 f'you hold</h3>{mine_html(mine)}</section>' if mine else '')
@@ -2310,7 +2466,9 @@ def kalshi_html(kl, mine=()):
             'pair\'s Polymarket leg, that market\'s own fee. A <b>pair</b> buys a side on each venue so that together they '
             'pay at least $1 whatever happens, as long as both rule texts resolve as read. <b>Reviewer only</b>: a research '
             'subagent\'s value the routine hasn\'t checked yet. '
-            f'Prices at {esc(str(kl["at"]).replace("T", " "))}; Refresh doesn\'t update this part.</p>'
+            f'Prices at {esc(str(kl["at"]).replace("T", " "))}; Refresh doesn\'t update this part'
+            + (f', but <a href="/pairs/">all {npairs} pairs found so far</a> have a page of their own with live prices '
+               'for both legs.' if npairs else '.') + '</p>'
             f'{mine_html(mine) if mine else ""}<h4>Cross-venue pairs</h4>{pairs}<h4>Kalshi picks (at least {MAIN_ANN * 100:.0f}% a year after the fee)</h4>'
             f'{picks}{cheaper}</section>')
 
@@ -2345,6 +2503,8 @@ def render(st, main, extra, noask, held, kl=None):
     mine = [(p, p['pair']) for p, _ in held if p.get('pair')]
     if kl or mine:
         tabs.append(('Kalshi', 'hunt-kalshi', (len(kl['picks']) + len(kl['pairs']) if kl else 0) + len(mine)))
+    if st.get('twinpairs') and os.path.exists(os.path.join(PAIRS_SITE, 'index.html')):
+        tabs.append(('All pairs ↗', '/pairs/', len(st['twinpairs'])))  # its own page (pairs_page), live prices on Refresh
     if noask:
         tabs.append(('No sellers', 'hunt-noask', len(noask)))
     button = (f'<button type="button" class="refresh" id="hunt-refresh" data-apr="{HOLD_APR}" data-sell-depth="{SELL_DEPTH}" data-min-days="{ANN_MIN_DAYS}" '
@@ -2709,7 +2869,7 @@ def render(st, main, extra, noask, held, kl=None):
   {resolved_html}
   <section id="hunt-main"><h3>{main_h2}</h3>{main_html}</section>
   {extra_html}
-  {kalshi_html(kl, mine)}
+  {kalshi_html(kl, mine, len(st.get('twinpairs') or {}) if os.path.exists(os.path.join(PAIRS_SITE, 'index.html')) else 0)}
   {noask_html}
   {dropped}
   <footer>
@@ -2771,6 +2931,272 @@ location.replace('/#' + (parts.includes(h) ? 'hunt-' + h : /^m\d+$/.test(h) ? h 
 
 # The page's Refresh button (the hunt's, in the top menu): live order books from Polymarket's CLOB (it allows any origin), the same math as econ(),
 # hold_econ() and advice(), written into the rows in place. Nothing is researched and nothing is saved.
+# /pairs/ (pairs_page()): every cross-venue pair, drawn by its script from the data block (__DATA__) at the build's
+# prices, then at live ones: it refreshes once on opening and again on each click of Refresh. Kalshi's quotes come
+# through the site's own KALSHI_PROXY (a vercel.json rewrite: Kalshi's API sends browsers no CORS headers),
+# Polymarket's from its CLOB's order books.
+PAIRS_HTML = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Cross-venue pairs · Morning brief</title>
+<link rel="icon" type="image/svg+xml" href="__ICON__">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=IBM+Plex+Mono:wght@400;500;600&family=Schibsted+Grotesk:wght@400;500;600&display=swap">
+<style>
+:root { --ground:#F3F5F9; --surface:#FFFFFF; --surface-2:#EEF1F7; --ink:#141A26; --muted:#5D6679; --faint:#8A93A6;
+  --rule:#DCE1EA; --accent:#2F4BCF; --up:#177A47; --down:#BD3434; --warn-bg:#FFF1D6; --warn-ink:#8A5300;
+  --display:"Bricolage Grotesque","Schibsted Grotesk",system-ui,sans-serif;
+  --body:"Schibsted Grotesk",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,monospace; }
+@media (prefers-color-scheme: dark) { :root { --ground:#0D111A; --surface:#141A25; --surface-2:#1A2130; --ink:#E7EAF1;
+  --muted:#9AA3B5; --faint:#6E7789; --rule:#262E3D; --accent:#8CA0FF; --up:#4FC98C; --down:#F27A7A;
+  --warn-bg:#3A2A0B; --warn-ink:#F5C165; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink); font-family: var(--body); font-size: 15px; line-height: 1.5; }
+.wrap { max-width: 1240px; margin: 0 auto; padding: 28px 20px 72px; }
+a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
+.back { font-size: 14px; font-weight: 600; }
+.kicker { margin: 24px 0 6px; font: 600 12px var(--body); letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+h1 { font-family: var(--display); font-weight: 700; font-size: clamp(28px, 5vw, 38px); line-height: 1.08; letter-spacing: -.02em; margin: 0 0 12px; }
+.note { color: var(--muted); font-size: 13.5px; max-width: 96ch; margin: 0 0 14px; }
+.bar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  padding: 10px 0; margin: 0 0 4px; background: var(--ground); border-bottom: 1px solid var(--rule); }
+#pairs-refresh { display: inline-flex; align-items: center; gap: 8px; font: 600 14px var(--body); color: var(--accent);
+  background: var(--surface); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); border-radius: 8px;
+  padding: 6px 14px; cursor: pointer; }
+#pairs-refresh:hover { background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
+#pairs-refresh:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#pairs-refresh:disabled { cursor: progress; opacity: .7; }
+#pairs-refresh .when { font-family: var(--mono); font-weight: 500; font-size: 12px; color: var(--muted); }
+#pairs-refresh .when:empty { display: none; }
+#pairs-refresh.busy span[aria-hidden] { animation: spin 1s linear infinite; }
+#pairs-refresh.err { color: var(--down); border-color: color-mix(in srgb, var(--down) 50%, transparent); }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #pairs-refresh.busy span[aria-hidden] { animation: none; } }
+#pairs-at { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+#pairs-counts { font-size: 13.5px; }
+label.only { font-size: 13.5px; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; cursor: pointer; margin-left: auto; }
+.box { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; overflow-x: auto; margin: 10px 0 14px; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: right; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600;
+  padding: 11px 12px 8px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+th[data-sort] { cursor: pointer; user-select: none; } th[data-sort]:hover { color: var(--ink); }
+th[aria-sort] { color: var(--ink); }
+td { text-align: right; padding: 10px 12px; border-bottom: 1px solid var(--rule); vertical-align: top; white-space: nowrap;
+  font-family: var(--mono); font-size: 13px; font-variant-numeric: tabular-nums; }
+tr:last-child td { border-bottom: 0; }
+th.n, td.n { text-align: right; width: 1%; padding-right: 4px; color: var(--faint); }
+th.mkt, td.mkt { text-align: left; font-family: var(--body); font-size: 14px; white-space: normal; min-width: 320px; }
+td.mkt .v { color: var(--faint); font-size: 12.5px; }
+td b { font-weight: 600; }
+.sub { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+.meta { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.tag, .held { font: 600 11px var(--body); padding: 1px 6px; border-radius: 4px; line-height: 1.5; }
+.tag { color: var(--muted); border: 1px solid var(--rule); }
+.tag.warn { color: var(--warn-ink); background: var(--warn-bg); border-color: transparent; }
+.tag.new { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+.held { color: var(--surface); background: var(--ink); }
+.why { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+tr.clear td:first-child { box-shadow: inset 3px 0 0 var(--up); }
+tr.dim td:not(.mkt) { color: var(--faint); } tr.dim td:not(.mkt) b { font-weight: 500; }
+.r3 b { color: var(--up); } .r2 b { color: color-mix(in srgb, var(--up) 75%, var(--ink)); } .r0 b { color: var(--muted); }
+.up { color: var(--up); } .down { color: var(--down); }
+tr.moved td { animation: flash 2.4s ease-out; }
+@keyframes flash { from { background: color-mix(in srgb, var(--accent) 16%, transparent); } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { tr.moved td { animation: none; } }
+footer { margin-top: 30px; padding-top: 14px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--muted); }
+@media (max-width: 640px) { .wrap { padding: 18px 12px 56px; } label.only { margin-left: 0; } th.mkt, td.mkt { min-width: 240px; } }
+</style></head>
+<body><div class="wrap">
+<a class="back" href="/">← Morning brief</a>
+<div class="kicker">Kalshi × Polymarket</div>
+<h1>Cross-venue pairs</h1>
+<p class="note">Every pair the morning scan has found, whether it pays or not: a Kalshi market and its Polymarket twin
+whose rules the daily review found the same, or one YES covering more cases than the other. Buying the Kalshi side and
+the opposite Polymarket side pays at least $1 whatever happens, as long as both rule texts resolve as read (a wider YES
+pairs with the other venue's NO and pays $2 if only it comes true). <b>Cost</b> is both best asks with their taker fees
+(Kalshi 7% × p × (1 − p) a contract, Polymarket the market's own rate), the cheaper way round where both work.
+<b>Size</b> is how many pairs those two asks hold. <b>Per yr</b> counts to the later of the two ends. A green edge marks
+a pair that makes 1% and 10% a year; <b>Reviewer only</b> means the routine hasn't re-read the rules itself.</p>
+<div class="bar">
+  <button type="button" id="pairs-refresh" title="Fetch both legs' order books again: Kalshi's quotes and Polymarket's books"><span aria-hidden="true">↻</span><span class="lbl">Refresh</span><span class="when"></span></button>
+  <span id="pairs-counts"></span>
+  <span id="pairs-at">Prices from the build at __BUILT__</span>
+  <label class="only"><input type="checkbox" id="pairs-under"> Under $1 only</label>
+</div>
+<div class="box"><table id="pairs">
+<thead><tr><th class="n">#</th><th class="mkt">Pair</th>
+<th title="The Kalshi side to buy and its best ask; under it the cost with Kalshi's fee and the contracts at that ask">Kalshi leg</th>
+<th title="The opposite Polymarket side and its best ask (a NO costs 1 − the YES bid); under it the cost with its fee and the shares at that ask">Polymarket leg</th>
+<th data-sort="cost" data-first="asc" title="Both legs with their fees: the pair pays at least $1">Cost</th>
+<th data-sort="tot" data-first="desc" title="1 ÷ cost − 1, held to the end">Return</th>
+<th data-sort="ann" data-first="desc" aria-sort="descending" title="Return ÷ years to the later end (at least 14 days)">Per yr ▾</th>
+<th data-sort="size" data-first="desc" title="Pairs the two best asks hold: the smaller of the two sizes">Size</th></tr></thead>
+<tbody><tr><td class="mkt" colspan="8">The table needs JavaScript.</td></tr></tbody></table></div>
+<footer>Built by the morning routine from the hunt's Kalshi scan and the daily review of each twin's rules. Nothing here is
+bought automatically, and nothing here is financial advice. <a href="/#hunt-kalshi">The hunt's Kalshi part</a> ·
+<a href="/">Morning brief</a></footer>
+</div>
+<script type="application/json" id="pairs-data">__DATA__</script>
+<script>
+(() => {
+  const D = JSON.parse(document.getElementById('pairs-data').textContent);
+  const $ = s => document.querySelector(s);
+  const tbody = $('#pairs tbody'), btn = $('#pairs-refresh'), lbl = btn.querySelector('.lbl'), when = btn.querySelector('.when');
+  const stamp = $('#pairs-at'), counts = $('#pairs-counts'), only = $('#pairs-under');
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const num = v => v == null || v === '' || isNaN(+v) ? null : +v;
+  const px = x => x == null ? '–' : String(+x.toPrecision(3));
+  const f3 = x => x == null ? '–' : x.toFixed(3);
+  const pct1 = x => (x >= 0 ? '+' : '−') + Math.abs(x * 100).toFixed(1) + '%';
+  const pct0 = x => (x >= 0 ? '+' : '−') + Math.round(Math.abs(x * 100)).toLocaleString('en-US') + '%';
+  const qty = x => x == null ? '–' : Math.floor(x).toLocaleString('en-US');
+  const ok = x => x != null && x > 0 && x < 1;
+  const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/Copenhagen' });
+  const live = s => !s || s === 'active' || s === 'open';
+  // Both ways round where the rules allow (same rules either way; a wider YES with the other venue's NO), each with
+  // its cost after both fees, return to the later end, yearly rate and size; best is the cheaper priced way.
+  const econ = e => {
+    const k = e.kq || {}, p = e.pq || {}, ways = [];
+    if (e.rel !== 'narrower') ways.push({ ks: 'YES', ka: k.yes_ask, kz: k.yes_ask_size, ps: 'NO', pa: p.bid != null ? 1 - p.bid : null, pz: p.bid_size });
+    if (e.rel !== 'wider') ways.push({ ks: 'NO', ka: k.no_ask ?? (k.yes_bid != null ? 1 - k.yes_bid : null), kz: k.yes_bid_size, ps: 'YES', pa: p.ask, pz: p.ask_size });
+    const end = e.kend > e.pend ? e.kend : e.pend;
+    const days = Math.max(1, Math.round((Date.parse(end) - Date.parse(today())) / 864e5));
+    for (const w of ways) {
+      if (!ok(w.ka) || !ok(w.pa) || !live(k.status) || e.pclosed) continue;
+      w.kc = w.ka + D.taker * (e.mult || 1) * w.ka * (1 - w.ka);
+      w.pc = w.pa + (e.fee || 0) * w.pa * (1 - w.pa);
+      w.cost = w.kc + w.pc; w.tot = 1 / w.cost - 1; w.ann = w.tot * 365 / Math.max(days, D.min_days);
+      w.size = w.kz != null && w.pz != null ? Math.min(w.kz, w.pz) : null;
+    }
+    const priced = ways.filter(w => w.cost != null).sort((a, b) => a.cost - b.cost);
+    return { best: priced[0] || ways[0] || null, other: priced[1] || null };
+  };
+  let sortKey = 'ann', sortDir = -1, moved = new Map();
+  const since = D.pairs.reduce((m, e) => e.first < m ? e.first : m, D.day);  // the page's first day: nothing is New then
+  const tone = a => a >= 1 ? 'r3' : a >= 0.5 ? 'r2' : a >= D.min_ann ? 'r1' : 'r0';
+  const relHow = e => e.rel === 'same' ? 'Same question on both: one leg pays $1, whichever way it goes.'
+    : `Pays $1, or $2 if only ${e.rel === 'wider' ? 'Kalshi' : 'Polymarket'}'s wider YES comes true.`;
+  const leg = (side, ask, cost, size, unit) => ok(ask)
+    ? `<b>${side} ${px(ask)}</b><div class="sub">${f3(cost ?? null)} with fee · ${qty(size)} ${unit}</div>`
+    : `<b>${side}</b><div class="sub">nobody sells</div>`;
+  const row = (e, i) => {
+    const { best: w, other } = e.x, k = e.kq || {};
+    const tags = [`<span class="tag" title="${esc(relHow(e))}">${esc(D.rel_text[e.rel] || e.rel)}</span>`];
+    if (e.held) tags.push('<span class="held" title="You hold both legs">Held</span>');
+    if (e.rejected) tags.push(`<span class="tag warn" title="${esc(e.rejected)}">Rejected by the routine</span>`);
+    else tags.push(e.checked ? '<span class="tag" title="The routine re-read both rule texts and confirmed how they compare">Checked</span>'
+      : '<span class="tag" title="A research subagent compared the rules; the routine hasn\'t checked them: read both before trading">Reviewer only</span>');
+    if (e.first === D.day && since < D.day) tags.push('<span class="tag new" title="Found in this morning\'s scan">New</span>');
+    if (!live(k.status)) tags.push(`<span class="tag warn">Kalshi ${esc(k.status)}${k.result ? ' ' + esc(k.result) : ''}</span>`);
+    if (e.pclosed) tags.push('<span class="tag warn">Polymarket closed</span>');
+    if (e.seen < D.day) tags.push(`<span class="tag" title="The scan last matched this twin on ${esc(e.seen)}: its spread or prices may have left the scan's bars">Last seen ${esc(e.seen)}</span>`);
+    const d = moved.get(e.ticker);
+    const cost = w && w.cost != null
+      ? `<b>${f3(w.cost)}</b>` + (d ? `<div class="sub ${d < 0 ? 'up' : 'down'}" title="Since the last prices">${d < 0 ? '▼' : '▲'} ${Math.abs(d * 100).toFixed(1)}¢</div>` : '')
+        + (other ? `<div class="sub" title="Kalshi ${other.ks} + Polymarket ${other.ps}">other way ${f3(other.cost)}</div>` : '')
+      : '<span class="sub">–</span>';
+    const priced = w && w.cost != null;
+    const cls = [priced && w.tot >= D.min_tot && w.ann >= D.min_ann ? 'clear' : '', !priced || w.cost >= 1 ? 'dim' : '', d ? 'moved' : ''].join(' ').trim();
+    return `<tr class="${cls}">
+<td class="n">${i}</td>
+<td class="mkt"><a href="${esc(e.kurl)}">${esc(e.kname)}</a> <span class="v">Kalshi</span><br>
+<a href="${esc(e.purl)}">${esc(e.pname)}</a> <span class="v">Polymarket</span>
+<div class="meta">${tags.join('')}</div>${e.why ? `<p class="why" title="${esc(e.why)}">${esc(e.why)}</p>` : ''}</td>
+<td>${w ? leg(w.ks, w.ka, w.kc, w.kz, 'contracts') : '–'}</td>
+<td>${w ? leg(w.ps, w.pa, w.pc, w.pz, 'shares') : '–'}</td>
+<td>${cost}</td>
+<td>${priced ? `<b>${pct1(w.tot)}</b>` : '–'}</td>
+<td class="${priced ? tone(w.ann) : ''}">${priced ? `<b>${pct0(w.ann)}</b>` : '–'}</td>
+<td>${priced && w.size != null ? `<b>${qty(w.size)}</b>` : '–'}</td>
+</tr>`;
+  };
+  const render = () => {
+    for (const e of D.pairs) e.x = econ(e);
+    const val = e => { const w = e.x.best; return w && w.cost != null ? w[sortKey] : null; };
+    const rows = D.pairs.filter(e => !only.checked || (e.x.best && e.x.best.cost < 1));
+    rows.sort((a, b) => {
+      const x = val(a), y = val(b);
+      if (x == null || y == null) return (x == null) - (y == null) || a.ticker.localeCompare(b.ticker);
+      return (x - y) * sortDir || a.ticker.localeCompare(b.ticker);
+    });
+    tbody.innerHTML = rows.map((e, i) => row(e, i + 1)).join('') ||
+      '<tr><td class="mkt" colspan="8">No pair costs under $1 at these prices.</td></tr>';
+    const priced = D.pairs.filter(e => e.x.best && e.x.best.cost != null);
+    const under = priced.filter(e => e.x.best.cost < 1).length;
+    const clear = priced.filter(e => e.x.best.tot >= D.min_tot && e.x.best.ann >= D.min_ann).length;
+    counts.innerHTML = `<b>${D.pairs.length}</b> pairs · <b>${under}</b> under $1 · <b>${clear}</b> make ${Math.round(D.min_tot * 100)}% and ${Math.round(D.min_ann * 100)}% a year`;
+  };
+  document.querySelectorAll('#pairs th[data-sort]').forEach(th => th.addEventListener('click', () => {
+    const k = th.dataset.sort;
+    sortDir = k === sortKey ? -sortDir : th.dataset.first === 'asc' ? 1 : -1;
+    sortKey = k;
+    document.querySelectorAll('#pairs th[data-sort]').forEach(h => {
+      h.removeAttribute('aria-sort'); h.textContent = h.textContent.replace(/ [▾▴]$/, '');
+    });
+    th.setAttribute('aria-sort', sortDir > 0 ? 'ascending' : 'descending');
+    th.textContent += sortDir > 0 ? ' ▴' : ' ▾';
+    render();
+  }));
+  only.addEventListener('change', render);
+  const chunks = (a, n) => { const o = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
+  const kalshi = async () => {
+    const parts = await Promise.all(chunks(D.pairs.map(e => e.ticker), 50).map(async c => {
+      const r = await fetch(`${D.proxy}?limit=100&tickers=${c.map(encodeURIComponent).join(',')}`, { cache: 'no-store' });
+      if (!r.ok) throw new Error(`Kalshi answered ${r.status}`);
+      return (await r.json()).markets || [];
+    }));
+    return new Map(parts.flat().map(m => [m.ticker, {
+      yes_bid: num(m.yes_bid_dollars), yes_ask: num(m.yes_ask_dollars), no_bid: num(m.no_bid_dollars), no_ask: num(m.no_ask_dollars),
+      yes_bid_size: num(m.yes_bid_size_fp), yes_ask_size: num(m.yes_ask_size_fp), status: m.status, result: m.result || '' }]));
+  };
+  const poly = async () => {
+    const toks = [...new Set(D.pairs.map(e => e.tok).filter(Boolean))];
+    const parts = await Promise.all(chunks(toks, 100).map(async c => {
+      const r = await fetch('https://clob.polymarket.com/books', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                                  body: JSON.stringify(c.map(t => ({ token_id: t }))) });
+      if (!r.ok) throw new Error(`Polymarket answered ${r.status}`);
+      return r.json();
+    }));
+    return new Map(parts.flat().map(b => {
+      const bids = (b.bids || []).map(o => [+o.price, +o.size]).sort((x, y) => y[0] - x[0]);
+      const asks = (b.asks || []).map(o => [+o.price, +o.size]).sort((x, y) => x[0] - y[0]);
+      return [b.asset_id, { bid: bids.length ? bids[0][0] : null, bid_size: bids.length ? bids[0][1] : null,
+                            ask: asks.length ? asks[0][0] : null, ask_size: asks.length ? asks[0][1] : null }];
+    }));
+  };
+  const refresh = async () => {
+    btn.disabled = true; btn.classList.add('busy'); btn.classList.remove('err'); lbl.textContent = 'Refreshing…';
+    const before = new Map(D.pairs.map(e => [e.ticker, e.x && e.x.best && e.x.best.cost]));
+    const [k, p] = await Promise.allSettled([kalshi(), poly()]);
+    let nk = 0, np = 0;
+    if (k.status === 'fulfilled') for (const e of D.pairs) { const q = k.value.get(e.ticker); if (q) { e.kq = q; nk++; } }
+    if (p.status === 'fulfilled') for (const e of D.pairs) { const q = e.tok && p.value.get(e.tok); if (q) { e.pq = q; np++; } }
+    moved = new Map();
+    for (const e of D.pairs) {
+      const a = before.get(e.ticker), w = econ(e).best, b = w && w.cost;
+      if (a != null && b != null && Math.abs(b - a) >= 5e-4) moved.set(e.ticker, b - a);
+    }
+    render();
+    const t = new Date().toLocaleTimeString('en-GB', { timeZone: 'Europe/Copenhagen', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const errs = [k, p].filter(r => r.status === 'rejected').map(r => r.reason && r.reason.message || 'no answer');
+    const ntok = D.pairs.filter(e => e.tok).length;
+    stamp.textContent = `Live at ${t}: Kalshi ${nk}/${D.pairs.length}, Polymarket ${np}/${ntok}` +
+      (moved.size ? `, ${moved.size} moved` : '') + (errs.length ? ` (${errs.join('; ')}: those as before)` : '') + ` · built __BUILT__`;
+    btn.disabled = false; btn.classList.remove('busy');
+    if (errs.length === 2) { btn.classList.add('err'); lbl.textContent = 'Retry'; when.textContent = ''; }
+    else { lbl.textContent = 'Refresh'; when.textContent = t.slice(0, 5); }
+  };
+  btn.addEventListener('click', refresh);
+  render();
+  refresh();
+})();
+</script>
+</body></html>
+'''
+
+
 REFRESH_JS = r"""
 (() => {
   const btn = document.getElementById('hunt-refresh');

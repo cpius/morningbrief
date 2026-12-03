@@ -242,13 +242,15 @@ def match(kalshi, poly):
 
 
 def quotes(tickers):
-    """Live prices for some Kalshi markets: {ticker: dict(yes_bid, yes_ask, no_bid, no_ask, status, result)}."""
+    """Live prices for some Kalshi markets: {ticker: dict(yes_bid, yes_ask, no_bid, no_ask, yes_bid_size, yes_ask_size,
+    status, result)}. A NO ask is a YES bid the other way round, so its size is yes_bid_size."""
     out, tickers = {}, sorted(set(tickers))
     for i in range(0, len(tickers), 50):
         part = ','.join(tickers[i:i + 50])
         for m in get(f'{API}/markets?tickers={urllib.parse.quote(part, safe=",")}&limit=100').get('markets') or []:
             out[m['ticker']] = dict(yes_bid=_f(m.get('yes_bid_dollars')), yes_ask=_f(m.get('yes_ask_dollars')),
                                     no_bid=_f(m.get('no_bid_dollars')), no_ask=_f(m.get('no_ask_dollars')),
+                                    yes_bid_size=_f(m.get('yes_bid_size_fp')), yes_ask_size=_f(m.get('yes_ask_size_fp')),
                                     status=m.get('status'), result=m.get('result') or '')
     return out
 
