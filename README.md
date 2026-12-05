@@ -380,8 +380,8 @@ it ("All pairs ↗"), and so does the Kalshi part.
 
 Since 5 Dec 2026 (Mads's request) a bot checks the pairs on `/pairs/` every 5 minutes and logs the pair trades it would
 make. It places no orders and holds no trading key: the log is for judging the rules before any real trading. It runs
-on GitHub Actions (`.github/workflows/pairbot.yml`, free on this public repo; GitHub's schedule can slip to every 10–15
-minutes) and keeps its log on the `bot-log` branch: `LOG.md` to read, `log.jsonl` (every event) and `state.json` (paper
+on GitHub Actions (`.github/workflows/pairbot.yml`, free on this public repo), started every 5 minutes by a Vercel cron
+(see **Start** below), and keeps its log on the `bot-log` branch: `LOG.md` to read, `log.jsonl` (every event) and `state.json` (paper
 pairs, halt). It commits only when something happens, plus about once an hour so `LOG.md` shows the last check.
 
 - **Rules** (the docstring of `bot/pairbot.py` has them all): buy only, never sell; only pairs the routine checked and
@@ -400,6 +400,14 @@ pairs, halt). It commits only when something happens, plus about once an hour so
   holds under `bot/`), and read the log in the browser from raw.githubusercontent.com (`?t=` skips its 5-minute cache)
   and the runs from GitHub's API, unauthenticated: 60 reads an hour per network, one for the log page and two for the
   runs page. The brief's top menu has a "Pair bot ↗" tab (`hunt.py` nav).
+- **Start.** GitHub's own schedule fires only a few times a day (no scheduled run at all in the first 4.5 hours on 5 Dec
+  2026, after disable/enable and a cron edit), so Vercel's cron calls `/api/kick` every 5 minutes (`crons` in
+  `deploy.py`'s `VERCEL_JSON`, production deployments only). That function (`bot/api/kick.js`, shipped as `api/kick.js`
+  by `deploy.body()`) starts the workflow through GitHub's API with `inputs.via=vercel-cron` (run name
+  "Pair bot (paper) · Vercel cron"). It needs the Vercel production variable `GH_DISPATCH_TOKEN`: a fine-grained token for
+  this repo only with "Actions: read and write", which Mads creates and adds himself; a new value takes effect at the next
+  deploy. Whoever calls it, it starts at most one run per 2 minutes and none while one is going; setting `CRON_SECRET`
+  too limits it to Vercel's cron. GitHub's schedule (`2-57/5`) stays as a backup. `deep.pull_site()` never fetches `api/`.
 - **Cash.** Polymarket's from chain (pUSD `0xc011a7e1…` on Polygon, public nodes); Kalshi's from `/portfolio/balance` with
   the read-only key in the repo secrets `KALSHI_KEY_ID` and `KALSHI_PRIVATE_KEY` (same format as the routine's). Without
   them the bot sizes on Polymarket cash alone and says so. `LOG.md` gives Polymarket cash (public on chain anyway), never
