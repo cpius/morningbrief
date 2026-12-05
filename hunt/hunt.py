@@ -73,7 +73,7 @@ hold-vs-sell figures compare what both sides sell for now with the $1 a pair is 
 fair value says.
 Only the standard library is used.
 """
-import argparse, copy, datetime, glob, gzip, html, json, os, re, shutil, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import argparse, bisect, copy, datetime, glob, gzip, html, json, os, re, shutil, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
@@ -1477,6 +1477,44 @@ def held_legs(x):
     return x['legs']
 
 
+def note_paired(st):
+    """Every market that has been part of a held pair, in st['paired']: 'poly' maps the Polymarket leg's token (the
+    side held) to dict(pid, cid, ticker, name, side, url, since), 'kalshi' the Kalshi ticker to dict(name, url, end,
+    since). Once paired, always: a pair that closes or loses a leg keeps its history there, so the brief's Positions
+    and Profit/Loss leave those markets out for good and the pairs page has their P/L. Only `pair --drop` takes a leg
+    out (unpair())."""
+    reg = st.setdefault('paired', {})
+    poly, kal = reg.setdefault('poly', {}), reg.setdefault('kalshi', {})
+    byid = {p['id']: p for p in st.get('resolved', []) + st['picks']}
+    for t, x in (st.get('pairs') or {}).items():
+        legs = held_legs(x)
+        if not legs:
+            continue
+        k = kal.setdefault(t, dict(since=min(l.get('at') or at_now() for l in legs)))
+        k.update(name=x.get('kname') or k.get('name') or t, url=x.get('kurl') or k.get('url'), end=x.get('kend') or k.get('end'))
+        for l in legs:
+            p = byid.get(l['pid'])
+            if not p or not p.get('token'):
+                continue
+            poly.setdefault(p['token'], dict(since=l.get('at') or at_now())).update(
+                pid=l['pid'], cid=p.get('cid'), ticker=t, name=p['name'], side=p['side'], url=p.get('url'))
+
+
+def unpair(st, t, pid=None):
+    """`pair --drop`: the leg `pid` of Kalshi ticker t, or without one the whole pair, out of st['paired'] again."""
+    reg = st.get('paired') or {}
+    poly = reg.get('poly') or {}
+    for tok in [k for k, v in poly.items() if v.get('ticker') == t and (pid is None or v.get('pid') == pid)]:
+        del poly[tok]
+    if pid is None or not any(v.get('ticker') == t for v in poly.values()):
+        (reg.get('kalshi') or {}).pop(t, None)
+
+
+def paired_tokens(st):
+    """The Polymarket tokens that are or were a pair's leg (note_paired)."""
+    return set(((st.get('paired') or {}).get('poly') or {}))
+
+
 def kalshi_market(ticker):
     """The public facts a pair's rows need about its Kalshi market."""
     m = kalshi.get(f"{kalshi.API}/markets/{urllib.parse.quote(ticker)}")['market']
@@ -1553,6 +1591,7 @@ def sync_kalshi(st, ladders=False):
                 x.update(kbids=kalshi.sell_ladder(t, k['side']), kat=at_now())
         except Exception as e:
             print(f'pair {t}: Kalshi market data unavailable ({e!r}); keeping the last')
+    note_paired(st)
 
 
 def pair_econ(st, p):
@@ -1675,11 +1714,13 @@ def cmd_pair(a):
             if not x['legs']:
                 del pairs[t]
             drops.append(f'{t}|{a.pid}')
+            unpair(st, t, a.pid)
             write(STATE, st)
             print(f"{t}: leg {a.pid} dropped, {len(x['legs'])} left")
             return
         del pairs[t]
         drops.append(t)
+        unpair(st, t)
         write(STATE, st)
         print(f'{t}: pair record dropped')
         return
@@ -1693,6 +1734,7 @@ def cmd_pair(a):
     x['legs'] = [l for l in held_legs(x) if l['pid'] != a.pid] + [dict(pid=a.pid, rel=a.rel, why=a.why, at=at_now(),
                                                                        auto=False)]
     st['pair_drops'] = [d for d in drops if d not in (t, f'{t}|{a.pid}')]
+    note_paired(st)
     write(STATE, st)
     print(f"{t}: pairs with Polymarket {a.pid} ({a.rel}), {len(x['legs'])} leg{'s' if len(x['legs']) != 1 else ''}"
           + ('' if p and p.get('held') else '; that market is not held yet') + ('' if k else '; no Kalshi position read for it yet'))
@@ -1899,13 +1941,21 @@ def favicon():
         return ''
 
 
-def pairs_page(st):
-    """site/pairs/index.html: every pair in pair_list() with both legs' prices, what the pair costs with both fees, its
-    return and yearly rate, and how many pairs the best asks hold. Built at live prices; the page's Refresh fetches
-    them again (Kalshi through the site's own /kalshi-api/markets, which vercel.json forwards to Kalshi: its API sends
-    browsers no CORS headers). Returns the pairs."""
+def pairs_page(st, pheld=()):
+    """site/pairs/index.html: the pairs you hold, with their Profit/Loss over time (pair_book(), both venues) and a
+    row each (pair_rows()); then every pair in pair_list() with both legs' prices, what the pair costs with both
+    fees, its return and yearly rate, and how many pairs the best asks hold. Built at live prices; the page's Refresh
+    fetches them again (Kalshi through the site's own /kalshi-api/markets, which vercel.json forwards to Kalshi: its
+    API sends browsers no CORS headers) and redoes your pairs' P/L at them. pheld: the pairs' held Polymarket legs
+    [(position, hold_econ)]. Returns the pairs found."""
     reg = pair_list(st)
-    if not reg:
+    try:  # the pairs' own P/L; never a reason for the page to fail
+        book = pair_book(st)
+    except Exception as ex:
+        print(f'pairs P/L: left out ({ex!r})')
+        book = None
+    mine_rows = pair_rows(st, pheld, book)
+    if not reg and not mine_rows:
         return reg
     try:
         live = kalshi.quotes(sorted({e['ticker'] for e in reg.values()}), PAIR_MIN_LOT)
@@ -1935,12 +1985,15 @@ def pairs_page(st):
     except Exception as ex:
         print(f"pairs: Polymarket prices unavailable ({ex!r}); the page opens with the scan's")
     rows = sorted(reg.values(), key=lambda e: ((pair_cost(e) or (9,))[0], e['key']))
+    kal = (st.get('paired') or {}).get('kalshi') or {}  # the chart's names for the pairs: their Kalshi questions
+    names = {t: re.sub(r'^Will |\?$', '', (kal.get(t) or {}).get('name') or t) for t in (book or {}).get('by', {})}
     data = dict(at=at_now(), day=str(TODAY), taker=kalshi.TAKER, min_tot=PAIR_MIN, min_ann=PAIR_ANN, rel_text=REL_TEXT,
-                min_days=ANN_MIN_DAYS, proxy=KALSHI_PROXY, min_lot=PAIR_MIN_LOT, pairs=rows)
+                min_days=ANN_MIN_DAYS, proxy=KALSHI_PROXY, min_lot=PAIR_MIN_LOT, pairs=rows, book=book, book_names=names)
     os.makedirs(PAIRS_SITE, exist_ok=True)
     blob = json.dumps(data, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
     with open(os.path.join(PAIRS_SITE, 'index.html'), 'w') as fh:
-        fh.write(PAIRS_HTML.replace('__ICON__', favicon()).replace('__BUILT__', f'{NOW:%-d %b %H:%M}')
+        fh.write(PAIRS_HTML.replace('__ICON__', favicon()).replace('__INTRO__', PAIRS_INTRO)
+                 .replace('__MINE__', pairs_mine_html(st, mine_rows, book, pheld)).replace('__BUILT__', f'{NOW:%-d %b %H:%M}')
                  .replace('__DATA__', blob))
     under = [e for e in rows if (pair_cost(e) or (9,))[0] < 1]
     print(f"pairs page (site/pairs/index.html): {len(rows)} pairs, {len(under)} under $1 at build prices, "
@@ -1949,6 +2002,260 @@ def pairs_page(st):
         c, ks, ps = pair_cost(e)
         print(f"  pair {c:.3f} Kalshi {ks} + Polymarket {ps} ({e['rel']})  {e['kname']} ~ {e['pname']}")
     return reg
+
+
+PAIR_FINE = 30 * 86400   # the pairs' P/L chart: a point an hour over the last month ...
+PAIR_COARSE = 6 * 3600   # ... and every 6 hours before that
+
+
+def mark_at(series, t):
+    """The last price in [(time, price)] at or before t (the first one before it starts), or None."""
+    if not series:
+        return None
+    return series[max(bisect.bisect_right(series, (t, 9)) - 1, 0)][1]
+
+
+def unix(s):
+    """An ISO time (Kalshi's close_time) as Unix seconds, or None."""
+    try:
+        return int(datetime.datetime.fromisoformat(str(s).replace('Z', '+00:00')).timestamp())
+    except ValueError:
+        return None
+
+
+def pm_leg_book(tok, x):
+    """One pair's Polymarket leg from the wallet's own fills: [(time, shares, cash)] changes, cash with Polymarket's
+    fee in it (usdc_size) and a redemption as a sale at its payout; and the side's price history [(time, price)] from
+    the Data API (half-hourly over the last month, 12-hourly before), led by the first fill's price."""
+    rows = pages(f"{DATA}/v2/activity?user={WALLET}&condition={x['cid']}&limit=500")
+    ev, first = [], None
+    for a in sorted(rows, key=lambda a: a['timestamp']):
+        if a.get('token_id') != tok:
+            continue
+        if a['type'] == 'TRADE':
+            s = 1 if a['side'] == 'BUY' else -1
+            ev.append((a['timestamp'], s * a['size'], -s * a['usdc_size']))
+            first = first or (a['timestamp'], a['price'])
+        elif a['type'] == 'REDEEM':
+            ev.append((a['timestamp'], -a['size'], a['usdc_size']))
+    if not ev:
+        return ev, []
+    pts = {}
+    qs = (['interval=max'] if ev[0][0] < NOW.timestamp() - 29 * 86400 else []) + ['interval=1m&bucket_seconds=1800']
+    for q in qs:
+        try:
+            for r in pages(f'{DATA}/v2/prices-history?token_id={tok}&{q}'):
+                pts[r['timestamp']] = r['price']
+        except Exception as e:
+            print(f"pairs P/L: no price history for {x['name'][:40]} ({q}): {e!r}")
+    if first and (not pts or min(pts) > first[0]):
+        pts[first[0]] = first[1]
+    return ev, sorted(pts.items())
+
+
+def k_leg_book(t, creds):
+    """One pair's Kalshi leg from the account's fills (read-only key): [(time, YES contracts, cash)] changes in YES
+    terms (Kalshi nets a NO against a YES, so a NO bought is a YES sold at 1 − its price), cash less each fill's fee;
+    and the YES price history [(time, price)]: the midpoint of each hour's closing bid and ask (the last trade without
+    both), led by the first fill's price, and the payout once the market has settled."""
+    fills, cursor = [], ''
+    while True:
+        d = kalshi.private_get(f'/portfolio/fills?ticker={urllib.parse.quote(t)}&limit=200'
+                               + (f'&cursor={urllib.parse.quote(cursor)}' if cursor else ''), creds)
+        fills += d.get('fills') or []
+        cursor = d.get('cursor')
+        if not cursor or not d.get('fills'):
+            break
+    fills.sort(key=lambda f: f['ts'])
+    ev = []
+    for f in fills:
+        n, yp = float(f['count_fp']), float(f['yes_price_dollars'])
+        q = n if (f['side'] == 'yes') == (f['action'] == 'buy') else -n  # YES bought or NO sold: long YES
+        ev.append((f['ts'], q, -q * yp - float(f.get('fee_cost') or 0)))
+    if not ev:
+        return ev, []
+    m = kalshi.get(f'{kalshi.API}/markets/{urllib.parse.quote(t)}')['market']
+    series = kalshi.get(f"{kalshi.API}/events/{urllib.parse.quote(m['event_ticker'])}")['event']['series_ticker']
+    pts = {ev[0][0]: float(fills[0]['yes_price_dollars'])}
+    start, end = int(ev[0][0]) - 3600, int(NOW.timestamp())
+    while start < end:  # Kalshi gives a few thousand candles a call at most
+        stop = min(end, start + 4000 * 3600)
+        try:
+            cs = kalshi.get(f'{kalshi.API}/series/{series}/markets/{urllib.parse.quote(t)}/candlesticks'
+                            f'?start_ts={start}&end_ts={stop}&period_interval=60').get('candlesticks') or []
+        except Exception as e:
+            print(f'pairs P/L: no Kalshi price history for {t} ({e!r})')
+            cs = []
+        for c in cs:
+            b = kalshi._f((c.get('yes_bid') or {}).get('close_dollars'))
+            a = kalshi._f((c.get('yes_ask') or {}).get('close_dollars'))
+            last = kalshi._f((c.get('price') or {}).get('close_dollars'))
+            p = (a + b) / 2 if a is not None and b is not None and 0 < b <= a < 1 else last
+            if p is not None:
+                pts[c['end_period_ts']] = p
+        start = stop
+    if m.get('result') in ('yes', 'no'):  # settled: the payout from the close on
+        pts[unix(m.get('close_time')) or end] = 1.0 if m['result'] == 'yes' else 0.0
+    return ev, sorted(pts.items())
+
+
+def pair_book(st):
+    """Every pair's P/L over time, both venues: each market that has been in a pair (st['paired'], open or closed), at
+    each moment the cash its fills paid and brought in, both venues' fees included, plus what its contracts and shares
+    are worth at the price then (Polymarket's price, Kalshi's midpoint). Returns dict(t: times, total: P/L, by: {Kalshi
+    ticker: P/L}, legs: {ticker: the legs held now [dict(v: 'k' or 'p', id: ticker or token, side, n: contracts or
+    shares, mark: the side's price at the build)]}, cash: {ticker: the cash its fills paid (-) and brought in}), or None
+    without pairs or without the Kalshi key (the Kalshi legs' fills need it). P/L = cash + n × mark over the legs."""
+    reg = st.get('paired') or {}
+    poly, kal = reg.get('poly') or {}, reg.get('kalshi') or {}
+    if not kal:
+        return None
+    creds = kalshi.credentials()
+    if not creds:
+        print('pairs P/L: no Kalshi key, so no P/L for the pairs')
+        return None
+    with ThreadPoolExecutor(6) as ex:
+        pm = dict(zip(poly, ex.map(lambda tok: pm_leg_book(tok, poly[tok]), poly)))
+        kb = dict(zip(kal, ex.map(lambda t: k_leg_book(t, creds), kal)))
+    legs = {t: [('k', t, *kb[t])] + [('p', tok, *pm[tok]) for tok, x in poly.items() if x.get('ticker') == t]
+            for t in kal}
+    first = min((ev[0][0] for ls in legs.values() for _, _, ev, _ in ls if ev), default=None)
+    if first is None:
+        return None
+    now = int(NOW.timestamp())
+    t0 = int(first) - int(first) % 3600
+    times = [t for t in range(t0, now, 3600) if t >= now - PAIR_FINE or t % PAIR_COARSE == 0] + [now]
+
+    def at(ev, marks, t):
+        q = c = 0.0
+        for ts, dq, dc in ev:
+            if ts > t:
+                break
+            q += dq; c += dc
+        m = mark_at(marks, t)
+        return c + (q * m if abs(q) > 1e-6 and m is not None else 0.0), q, c, m
+    by, held, cash = {}, {}, {}
+    for t, ls in legs.items():
+        if not any(ev for _, _, ev, _ in ls):
+            continue
+        by[t] = [round(sum(at(ev, mk, x)[0] for _, _, ev, mk in ls), 2) for x in times]
+        held[t], c = [], 0.0
+        for v, i, ev, mk in ls:
+            _, q, ci, m = at(ev, mk, now)
+            if v == 'k':  # out of YES terms: NO contracts held are worth 1 − the YES price, and cost that much more
+                side, n, m = ('YES', q, m) if q >= 0 else ('NO', -q, None if m is None else 1 - m)
+                ci += min(q, 0)
+            else:
+                side, n = poly[i]['side'], q
+            c += ci
+            if n > 1e-6:
+                held[t].append(dict(v=v, id=i, side=side, n=round(n, 2), mark=m))
+        cash[t] = round(c, 4)
+    total = [round(sum(v[i] for v in by.values()), 2) for i in range(len(times))]
+    day = next((i for i, x in enumerate(times) if x >= now - 86400), 0)
+    for t in by:
+        print(f"pairs P/L: {t} {by[t][-1]:+,.2f} now, {by[t][-1] - by[t][day]:+,.2f} in 24 h")
+    print(f"pairs P/L: {total[-1]:+,.2f} on {len(by)} pairs since {datetime.datetime.fromtimestamp(first):%d %b %H:%M}, "
+          f"{total[-1] - total[day]:+,.2f} in 24 h")
+    return dict(t=times, total=total, by=by, legs=held, cash=cash)
+
+
+def pair_rows(st, pheld, book):
+    """The pairs page's Your pairs rows: one per pair in the P/L book (open or closed), its legs from pair_econ() while
+    held, else from st['paired']. The Cost, Value and P/L cells PAIRS_HTML's script fills from the book and redoes at
+    live prices on Refresh."""
+    reg = st.get('paired') or {}
+    kal, poly = reg.get('kalshi') or {}, reg.get('poly') or {}
+    wholes = {legs[0][1]['ticker']: (legs, e)
+              for legs, e in by_pair([(p, p['pair']) for p, _ in pheld if p.get('pair')])}
+    loose = {}  # a paired Polymarket position whose Kalshi leg has gone
+    for p, _ in pheld:
+        if not p.get('pair'):
+            loose.setdefault((poly.get(p['token']) or {}).get('ticker'), []).append(p)
+    keys = list(wholes)
+    for t in list((book or {}).get('by') or {}) + list(loose):
+        if t and t not in keys:
+            keys.append(t)
+    faint = '<span class="faint">–</span>'
+    rows = []
+    for i, t in enumerate(keys, 1):
+        k = kal.get(t) or {}
+        if t in wholes:
+            legs, e = wholes[t]
+            a = pair_advice(e)
+            end = datetime.date.fromisoformat(e['end'])
+            name = (f'<a href="{esc(e["kurl"])}">{esc(e["kname"])}</a> <span class="v">on Kalshi</span>' + ''.join(
+                f'<br><a href="{esc(p["url"])}">{esc(p["name"])}</a> <span class="v">on Polymarket</span>'
+                f'<div class="meta"><span class="tag">{esc(REL_TEXT.get(x["rel"], x["rel"]))}</span></div>' for p, x in legs))
+            kleg = f'<b>{e["kside"]} {e["kcount"]:,.0f}</b><div class="sub">@ {e["kavg"]:.3f} + ${e["kfees"]:,.2f} fees</div>'
+            pleg = '<br>'.join(f'<b>{p["side"]} {x["pcount"]:,.0f}</b><div class="sub">@ {p["held"]["avg"]:.3f}</div>'
+                               for p, x in legs)
+            locked = (f'<b class="{"up" if e["locked"] >= 0 else "down"}">{"+" if e["locked"] >= 0 else "−"}'
+                      f'${abs(e["locked"]):,.2f}</b><div class="sub">{e["locked_tot"] * 100:+.1f}% · pays '
+                      f'${e["n"]:,.0f} by {end.day} {end:%b}</div>')
+            sell = f'<b>{px(e["sell"])}</b><div class="sub">a pair</div>'
+            left = (f'<b>{e["tot"] * 100:+.1f}%</b><div class="sub">{pct(e["ann"])}/yr</div>'
+                    if e.get('tot') is not None else faint)
+            rec = f'<b class="{a[1]}">{a[0]}</b><div class="sub">{esc(a[2])}</div>'
+        else:
+            ps = loose.get(t) or []
+            name = (f'<a href="{esc(k.get("url") or kalshi.WEB)}">{esc(k.get("name") or t)}</a> <span class="v">on Kalshi</span>'
+                    + ''.join(f'<br><a href="{esc(x.get("url") or "#")}">{esc(x.get("name") or tok)}</a> '
+                              '<span class="v">on Polymarket</span>' for tok, x in poly.items() if x.get('ticker') == t))
+            kleg = '<span class="faint">none held</span>'
+            pleg = ('<br>'.join(f'<b>{p["side"]} {p["held"]["size"]:,.0f}</b><div class="sub">@ {p["held"]["avg"]:.3f}</div>'
+                                for p in ps) or '<span class="faint">none held</span>')
+            locked = sell = left = faint
+            rec = ('<b class="down">Unhedged</b><div class="sub">the Kalshi leg is gone</div>' if ps else
+                   '<b>Closed</b><div class="sub">its P/L is what both legs made</div>')
+        rows.append(f'<tr data-pair="{esc(t)}"><td class="n">{i}</td><td class="mkt">{name}</td>'
+                    f'<td data-k="Kalshi leg">{kleg}</td><td data-k="Polymarket leg">{pleg}</td>'
+                    f'<td data-k="Cost" class="pp-cost">{faint}</td><td data-k="Value" class="pp-val">{faint}</td>'
+                    f'<td data-k="P/L" class="pp-pl">{faint}</td><td data-k="Locked">{locked}</td>'
+                    f'<td data-k="Sell now">{sell}</td><td data-k="Left">{left}</td>'
+                    f'<td class="rec" data-k="Rec">{rec}</td></tr>')
+    return ''.join(rows)
+
+
+PAIRS_INTRO = ('<p class="note">Your pairs first: their Profit/Loss over time and each pair with both legs, both '
+               'venues together. The brief leaves these Polymarket positions out of its Positions, totals and '
+               'Profit/Loss. Under them, every pair the morning scan has found.</p>')
+
+
+def pairs_mine_html(st, rows, book, pheld=()):
+    """The pairs page's Profit/Loss card (filled by its script from pair_book()) and Your pairs table (pair_rows()).
+    The card also says what the open pairs are sure to make held to the end (pair_whole()'s locked, summed)."""
+    if not rows:
+        return ''
+    wholes = [e for _, e in by_pair([(p, p['pair']) for p, _ in pheld if p.get('pair')])]
+    lk = sum(e['locked'] for e in wholes)
+    lock = (f'<div class="pnl-lock" title="What the {len(wholes)} open pair{"s" if len(wholes) != 1 else ""} are sure to make '
+            'held to the end, against what both sides cost with their fees (Locked in the table)"><b class="'
+            f'{"up" if lk >= 0 else "down"}">{"+" if lk >= 0 else "−"}${abs(lk):,.2f}</b> locked in, held to the end</div>'
+            if wholes else '')
+    at = str((st.get('kpos') or {}).get('at') or 'never').replace('T', ' ')
+    tabs = ''.join(f'<button type="button" role="tab" data-k="{k}" aria-selected="{"true" if k == "ALL" else "false"}">{k}</button>'
+                   for k in ('1D', '1W', '1M', 'ALL'))
+    card = ('<section class="card" id="pairs-pnl" aria-label="The pairs\' profit and loss"><div class="pnl-head"><div>'
+            f'<h2>Profit/Loss</h2><span class="pnl-v"></span><span class="pnl-k"></span>{lock}</div>'
+            f'<div class="pnl-tabs" role="tablist" aria-label="Period">{tabs}</div></div>'
+            '<div class="pnl-plot"><svg role="img"></svg><div class="pnl-tip" hidden></div></div>'
+            '<p class="note">Every pair you hold or have held, both venues: at each hour the cash both legs\' fills paid '
+            'and brought in, with both venues\' fees, plus what the contracts and shares held were worth then '
+            '(Polymarket\'s price, Kalshi\'s midpoint). Built from your fills on both venues; Refresh adds a point at '
+            'the midpoints now. A pair\'s P/L moves with the two prices until it resolves; what it is sure to make is '
+            'under Locked below. Hover for each pair\'s part.</p></section>' if book else
+            '<p class="note">No Profit/Loss chart today: the build had no Kalshi key to read the Kalshi legs\' fills.</p>')
+    return (f'{card}<section id="pairs-mine"><h2>Your pairs</h2><p class="note">Read from your Kalshi account (read-only '
+            f'key) at {esc(at)} and your Polymarket positions. <b>Cost</b> is what both legs\' fills paid with their fees '
+            '(less any sales), <b>Value</b> both legs at the midpoints, <b>P/L</b> the difference. <b>Locked</b> is what '
+            'the pair is sure to make held to the end, against what both sides cost: a pair pays at least $1 whatever '
+            'happens, and one Kalshi position can hedge several Polymarket positions, its contracts shared among them. '
+            '<b>Sell now</b> is what both sides fetch at the bids (Kalshi\'s leg less its fee) and <b>Left</b> what '
+            'holding on still earns over that.</p><div class="box"><table id="mine"><thead><tr><th class="n">#</th>'
+            '<th class="mkt">Pair</th><th>Kalshi leg</th><th>Polymarket leg</th><th>Cost</th><th>Value</th><th>P/L</th>'
+            f'<th>Locked</th><th>Sell now</th><th>Left</th><th class="rec">Rec</th></tr></thead><tbody>{rows}</tbody>'
+            '</table></div></section>')
 
 
 # ---------------------------------------------------------------- smart money
@@ -2150,6 +2457,11 @@ def cmd_build(a):
             p['pair'] = e
     held = [(p, hold_econ(p)) for p in keep if p.get('held')]
     held.sort(key=lambda r: -held_value(r[0]))  # largest first, as the Positions table opens (SORT_JS redoes it from the cells)
+    # A pair's Polymarket legs (note_paired: every market that has been one) are left out of the brief's Positions;
+    # the pairs page has them, with the Kalshi legs, their P/L and the pairs' own Profit/Loss chart.
+    paired = paired_tokens(st)
+    pheld = [r for r in held if r[0]['token'] in paired]
+    held = [r for r in held if r[0]['token'] not in paired]
     st['built'] = NOW.isoformat(timespec='seconds')
     try:  # the Kalshi part; never a reason for the build to fail
         kl = kalshi_now(st)
@@ -2157,7 +2469,7 @@ def cmd_build(a):
         print(f'warning: Kalshi part left out: {e!r}')
         kl = None
     try:  # /pairs/: every pair found, at live prices; never a reason for the build to fail
-        pairs_page(st)
+        pairs_page(st, pheld)
     except Exception as e:
         print(f'warning: pairs page left out: {e!r}')
     try:  # /positions/: Polymarket's positions list with the book's fair values; never a reason for the build to fail
@@ -2167,7 +2479,7 @@ def cmd_build(a):
 
     os.makedirs(SITE, exist_ok=True)
     os.makedirs(WORK, exist_ok=True)
-    section, nav = render(st, main, extra, noask, held, kl)
+    section, nav = render(st, main, extra, noask, held, kl, pheld)
     with open(SECTION, 'w') as fh:
         fh.write(section)
     write(NAV, nav)
@@ -2196,7 +2508,8 @@ def cmd_build(a):
                                n=p['pair']['n'], cost=round(p['pair']['cost'], 2), locked=round(p['pair']['locked'], 2),
                                sell=p['pair']['sell'] and round(p['pair']['sell'], 4),
                                left=p['pair'].get('tot') and round(p['pair']['tot'], 4), rec=pair_advice(p['pair'])[0],
-                               end=p['pair']['end']) for p, _ in held if p.get('pair')],
+                               end=p['pair']['end']) for p, _ in pheld if p.get('pair')],
+                   paired=sorted(paired),
                    kalshi_account=(st.get('kpos') or {}).get('at'),
                    review=st['review'] if (st.get('review') or {}).get('day') == str(TODAY) else None,
                    kalshi=dict(at=kl['at'], swept=kl['swept'], reviewed=kl['reviewed'], picks=len(kl['picks']),
@@ -2214,9 +2527,15 @@ def cmd_build(a):
     for p, e in main[:10]:
         print(f"  {e['ann'] * 100:+7,.0f}%/yr {e['tot'] * 100:+4.0f}% {'APR ' if p.get('hold') else '    '}{p['side']} "
               f"{p['ask']:.3g} fair {p['fair']:.2f} ends {p['end']}  {p['name']}")
-    print(f"positions: {len(held)} held, {len(summary['held_above'])} with the bid above fair, "
-          f"{summary['held_unvalued']} without a fair value, hold-vs-sell edge ${summary['held_edge']:+,.0f}")
-    for p, h in held:
+    print(f"positions: {len(held)} held outside pairs (the brief's Positions), {len(pheld)} pair legs (the pairs page), "
+          f"{len(summary['held_above'])} with the bid above fair, {summary['held_unvalued']} without a fair value, "
+          f"hold-vs-sell edge ${summary['held_edge']:+,.0f}")
+    legs = {id(p) for p, _ in pheld}
+    for p, h in pheld + held:
+        if id(p) in legs and not p.get('pair'):
+            print(f"  paired leg {p['held']['size']:>8,.0f} {p['side']} with no Kalshi leg left: on the pairs page, not in "
+                  f"Positions  {p['name']}")
+            continue
         if p.get('pair'):
             e = p['pair']
             print(f"  pair {e['n']:>8,.0f} Kalshi {e['kside']} + {p['side']} here: cost {e['cost']:,.2f}, pays {e['n']:,.0f} "
@@ -2816,6 +3135,17 @@ def rec_filter_html(ranks):
     return (f'<div class="rec-filter" id="hunt-rec-filter" role="group" aria-label="Show positions by Rec"><span class="k">Show</span>'
             f'{chips}</div>')
 
+def pairs_note(pheld):
+    """The Positions note's last sentence: the pairs' legs are on the pairs page, out of this table and the brief's
+    totals and Profit/Loss."""
+    if not pheld:
+        return ''
+    n = len(pheld)
+    return (f'<b>Pairs</b>: {n} Polymarket position{"s" if n != 1 else ""} hedged on Kalshi {"are" if n != 1 else "is"} '
+            'left out of this table, the totals and Profit/Loss; <a href="/pairs/#pairs-mine">the pairs page</a> has '
+            'them with their Kalshi legs and the pairs\' own P/L.')
+
+
 def by_pair(mine):
     """The held pairs' Polymarket legs [(position, pair_econ)] grouped by Kalshi ticker, in the order first met:
     [(legs, pair_whole)]."""
@@ -2957,10 +3287,11 @@ def kalshi_html(kl, mine=(), npairs=0):
             f'{picks}{cheaper}</section>')
 
 
-def render(st, main, extra, noask, held, kl=None):
+def render(st, main, extra, noask, held, kl=None, pheld=()):
     """The brief's Positions table and Mispricing hunt section (markup, styles and scripts, all scoped to #hunt-scope) and
     the hunt's part of the page's top menu (tabs and the Refresh button). refresh.py puts both on the page, filling in the
-    Positions table's Value, 24h and "Why it moved" parts (pos_cell). kl is the Kalshi part (kalshi_now()) or None."""
+    Positions table's Value, 24h and "Why it moved" parts (pos_cell). kl is the Kalshi part (kalshi_now()) or None.
+    held: the positions outside pairs; pheld: the pairs' Polymarket legs, which only the Kalshi part shows (as pairs)."""
     rows = main + extra
     n_hold = sum(1 for p, _ in rows if p.get('hold'))
     n_fast, n_slow = len(main), len(extra)  # by rate, for the summary stats
@@ -2984,7 +3315,7 @@ def render(st, main, extra, noask, held, kl=None):
     if st['resolved']:
         tabs.append(('Resolved', 'hunt-resolved', len(st['resolved'])))
     tabs.append(('Picks', 'hunt-main', len(main)))
-    mine = [(p, p['pair']) for p, _ in held if p.get('pair')]
+    mine = [(p, p['pair']) for p, _ in pheld if p.get('pair')]
     if kl or mine:
         tabs.append(('Kalshi', 'hunt-kalshi', (len(kl['picks']) + len(kl['pairs']) if kl else 0) + len(by_pair(mine))))
     if st.get('twinpairs') and os.path.exists(os.path.join(PAIRS_SITE, 'index.html')):
@@ -2995,7 +3326,7 @@ def render(st, main, extra, noask, held, kl=None):
     button = (f'<button type="button" class="refresh" id="hunt-refresh" data-apr="{HOLD_APR}" data-sell-depth="{SELL_DEPTH}" data-min-days="{ANN_MIN_DAYS}" '
         f'data-main="{MAIN_ANN}" data-min-edge="{MIN_EDGE}" data-built="{NOW:%H:%M}" data-built-ts="{int(NOW.timestamp())}" '
         f'data-pair-ann="{PAIR_ANN}" data-pair-tol="{PAIR_TOL}" '
-        f'data-wallet="{WALLET}" '
+        f'data-wallet="{WALLET}" data-paired="{",".join(sorted(paired_tokens(st)))}" '
         f'title="Fetch the current order books, your positions and your P/L from Polymarket: redo the bids, asks, returns and '
         f'recommendations at those prices and redraw the Profit/Loss chart. Fair values and the ranking stay as built.">'
         f'<span aria-hidden="true">↻</span>'
@@ -3034,9 +3365,7 @@ def render(st, main, extra, noask, held, kl=None):
                      'why it moved. Sorted by Value, largest first; click Traded, To win, Value, 24H or Rec to sort by it, '
                      'and again to reverse. The chips above show only the Rec calls you pick; All shows every position. '
                      'Refresh redoes the prices, Value, P/L, Rec and the hold-vs-sell figures; 24H stays as built. '
-                     '<b>Pair</b>: a position hedged on Kalshi is judged as the pair: '
-                     f'<b>Pair, hold</b> while it still earns {PAIR_ANN * 100:.0f}% a year or more, <b>Pair converged, unwind</b> '
-                     'below it, and <b>Pair unbalanced</b> when the two legs differ in size; the Kalshi tab lists the whole pair.'
+                     f'{pairs_note(pheld)}'
                      f'{f" {unvalued} not valued yet." if unvalued else ""}</p>{held_table_html(held)}</section>')
     main_html = table_html(main, 'hunt-picks-table') if main else f'<p class="note">Nothing clears {MAIN_ANN * 100:.0f}% a year today.</p>'
     rest = len(main) - len(fresh)
@@ -3804,12 +4133,53 @@ tr.moved td { animation: flash 2.4s ease-out; }
 @keyframes flash { from { background: color-mix(in srgb, var(--accent) 16%, transparent); } to { background: transparent; } }
 @media (prefers-reduced-motion: reduce) { tr.moved td { animation: none; } }
 footer { margin-top: 30px; padding-top: 14px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--muted); }
+h2 { font-family: var(--display); font-weight: 700; font-size: 22px; line-height: 1.15; letter-spacing: -.01em; margin: 30px 0 8px; }
+.card { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 18px 20px 12px; margin: 16px 0 6px; }
+.card h2 { margin: 0 0 2px; font-size: 20px; }
+.card .note { margin: 10px 0 0; }
+.pnl-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: start; gap: 8px 20px; }
+.pnl-v { font: 500 28px var(--mono); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.pnl-k { font-size: 13px; color: var(--muted); margin-left: 10px; }
+.pnl-lock { font-size: 13px; color: var(--muted); margin-top: 2px; } .pnl-lock b { font: 600 13px var(--mono); }
+.pnl-tabs { display: flex; gap: 2px; }
+.pnl-tabs button { font: 600 12.5px var(--mono); color: var(--muted); background: none; border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+.pnl-tabs button:hover { color: var(--ink); background: var(--surface-2); }
+.pnl-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.pnl-tabs button[aria-selected="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.pnl-plot { position: relative; margin-top: 10px; }
+.pnl-plot svg { display: block; width: 100%; height: 220px; overflow: visible; cursor: crosshair; touch-action: pan-y; }
+.pnl-plot .grid { stroke: var(--rule); stroke-width: 1; }
+.pnl-plot .zero { stroke: var(--faint); stroke-width: 1; }
+.pnl-plot .tick { font: 11px var(--mono); fill: var(--muted); font-variant-numeric: tabular-nums; }
+.pnl-plot .area { fill: var(--accent); opacity: .1; }
+.pnl-plot .line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.pnl-plot .end { fill: var(--surface); stroke: var(--accent); stroke-width: 2; }
+.pnl-plot .end.live { fill: var(--accent); stroke: var(--surface); }
+.pnl-plot .cross { stroke: var(--faint); stroke-dasharray: 3 3; }
+.pnl-plot .dot { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
+.pnl-tip { position: absolute; top: -8px; transform: translateY(-100%); pointer-events: none; z-index: 3; background: var(--surface);
+  border: 1px solid var(--rule); border-radius: 8px; padding: 8px 10px; font: 12px var(--mono); white-space: nowrap;
+  box-shadow: 0 6px 18px rgb(0 0 0 / .1); display: grid; gap: 2px; }
+.pnl-tip .t { color: var(--muted); }
+.pnl-tip .r { display: flex; justify-content: space-between; gap: 16px; }
+#mine td.mkt { min-width: 300px; }
+#mine td.rec { text-align: left; white-space: normal; min-width: 130px; font-family: var(--body); }
+#mine .ink { color: var(--ink); } #mine .warn { color: var(--warn-ink); }
 @media (max-width: 640px) { .wrap { padding: 18px 12px 56px; } label.only { margin-left: 0; } th.mkt, td.mkt { min-width: 240px; } }
 </style></head>
 <body><div class="wrap">
 <a class="back" href="/">← Morning brief</a>
 <div class="kicker">Kalshi × Polymarket</div>
 <h1>Cross-venue pairs</h1>
+__INTRO__
+<div class="bar">
+  <button type="button" id="pairs-refresh" title="Fetch both legs' order books again: Kalshi's quotes and Polymarket's books"><span aria-hidden="true">↻</span><span class="lbl">Refresh</span><span class="when"></span></button>
+  <span id="pairs-counts"></span>
+  <span id="pairs-at">Prices from the build at __BUILT__</span>
+  <label class="only"><input type="checkbox" id="pairs-under"> Under $1 only</label>
+</div>
+__MINE__
+<h2 id="pairs-all">Every pair found</h2>
 <p class="note">Every pair the morning scan has found, whether it pays or not: a Kalshi market and its Polymarket twin,
 or a related Polymarket market on the same subject, whose rules the daily review compared. Same rules pair either way
 round (Kalshi's side with Polymarket's other side); a wider YES pairs with the other venue's NO and pays $2 if only it
@@ -3820,12 +4190,6 @@ their taker fees (Kalshi 7% × p × (1 − p) a contract, Polymarket the market'
 <b>Size</b> is how many pairs those two asks hold. Book levels of less than one share or contract are passed over,
 so the best ask is the best one with at least that much behind it. <b>Per yr</b> counts to the later of the two ends. A green edge marks
 a pair that makes 1% and 10% a year; <b>Reviewer only</b> means the routine hasn't re-read the rules itself.</p>
-<div class="bar">
-  <button type="button" id="pairs-refresh" title="Fetch both legs' order books again: Kalshi's quotes and Polymarket's books"><span aria-hidden="true">↻</span><span class="lbl">Refresh</span><span class="when"></span></button>
-  <span id="pairs-counts"></span>
-  <span id="pairs-at">Prices from the build at __BUILT__</span>
-  <label class="only"><input type="checkbox" id="pairs-under"> Under $1 only</label>
-</div>
 <div class="box"><table id="pairs">
 <thead><tr><th class="n">#</th><th class="mkt">Pair</th>
 <th title="The Kalshi side to buy and its best ask of at least one contract; under it the cost with Kalshi's fee and the contracts at that ask">Kalshi leg</th>
@@ -3840,6 +4204,133 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
 <a href="/">Morning brief</a></footer>
 </div>
 <script type="application/json" id="pairs-data">__DATA__</script>
+<script>
+// The pairs' Profit/Loss card and Your pairs table (pair_book() and pair_rows() in hunt.py). The chart is the build's
+// hourly P/L of every pair, both venues; Refresh (window.pairsLive) prices the legs held now at live midpoints and
+// puts that on as the last point, and redoes each pair's Cost, Value and P/L.
+(() => {
+  const D = JSON.parse(document.getElementById('pairs-data').textContent), B = D.book;
+  const card = document.getElementById('pairs-pnl');
+  if (!B || !card) return;
+  const svg = card.querySelector('svg'), tip = card.querySelector('.pnl-tip'), big = card.querySelector('.pnl-v');
+  const sub = card.querySelector('.pnl-k'), tabs = [...card.querySelectorAll('.pnl-tabs button')];
+  const usd = (x, sign) => (sign ? (x > 0.005 ? '+' : x < -0.005 ? '−' : '') : x < -0.005 ? '−' : '') + '$' +
+    Math.abs(x).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const tone = x => x > 0.005 ? 'up' : x < -0.005 ? 'down' : '';
+  const when = new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Copenhagen' });
+  const day = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'Europe/Copenhagen' });
+  const hour = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Copenhagen' });
+  const keys = Object.keys(B.by);
+  const T = B.t.slice(), TOT = B.total.slice(), BY = Object.fromEntries(keys.map(k => [k, B.by[k].slice()]));
+  const SPAN = { '1D': 86400, '1W': 7 * 86400, '1M': 30 * 86400, 'ALL': Infinity };
+  const LABEL = { '1D': 'past day', '1W': 'past week', '1M': 'past month', 'ALL': 'since the first pair trade' };
+  let period = 'ALL', live = false, liveAt = null;
+  for (const b of tabs) if (b.dataset.k !== 'ALL' && T[T.length - 1] - T[0] <= SPAN[b.dataset.k]) b.hidden = true;  // as long as ALL
+  const startOf = k => { const t0 = T[T.length - 1] - SPAN[k]; const i = T.findIndex(t => t >= t0); return i < 0 ? 0 : i; };
+  // P/L of one pair now: the cash its fills paid and brought in, plus its legs at their marks
+  const plNow = (k, marks) => B.cash[k] + (B.legs[k] || []).reduce((s, l) => s + l.n * (marks.get(l.id) ?? l.mark ?? 0), 0);
+  const costOf = k => -B.cash[k], valueOf = (k, marks) => (B.legs[k] || []).reduce((s, l) => s + l.n * (marks.get(l.id) ?? l.mark ?? 0), 0);
+  const rows = (marks) => {
+    for (const tr of document.querySelectorAll('#mine tr[data-pair]')) {
+      const k = tr.dataset.pair;
+      if (!(k in B.cash)) continue;
+      const cost = costOf(k), value = valueOf(k, marks), pl = value - cost, held = (B.legs[k] || []).length;
+      tr.querySelector('.pp-cost').innerHTML = held ? `<b>${usd(cost)}</b><div class="sub">both legs, fees in</div>` : '<span class="faint">–</span>';
+      tr.querySelector('.pp-val').innerHTML = held ? `<b>${usd(value)}</b><div class="sub">at the mid${live ? 's now' : 's'}</div>` : '<span class="faint">–</span>';
+      tr.querySelector('.pp-pl').innerHTML = `<b class="${tone(pl)}">${usd(pl, true)}</b>` +
+        (held && cost > 0 ? `<div class="sub ${tone(pl)}">${pl >= 0 ? '+' : '−'}${Math.abs(pl / cost * 100).toFixed(2)}%</div>` : '<div class="sub">realized</div>');
+    }
+  };
+  const W = () => svg.clientWidth || 800, H = 220, PAD = { l: 64, r: 12, t: 10, b: 24 };
+  let geo = null;
+  const draw = () => {
+    const i0 = startOf(period), base = TOT[i0], xs = T.slice(i0), ys = TOT.slice(i0).map(v => v - base);
+    const w = W(), x0 = xs[0], x1 = Math.max(xs[xs.length - 1], x0 + 1);
+    let lo = Math.min(0, ...ys), hi = Math.max(0, ...ys);
+    if (hi - lo < 1) { hi += 0.5; lo -= 0.5; }
+    const padY = (hi - lo) * 0.08; lo -= padY; hi += padY;
+    const X = t => PAD.l + (t - x0) / (x1 - x0) * (w - PAD.l - PAD.r), Y = v => PAD.t + (hi - v) / (hi - lo) * (H - PAD.t - PAD.b);
+    const step = (() => { const r = (hi - lo) / 4, m = 10 ** Math.floor(Math.log10(r)); return [1, 2, 2.5, 5, 10].map(f => f * m).find(s => s >= r) || r; })();
+    let g = '';
+    for (let v = Math.ceil(lo / step) * step; v <= hi; v += step)
+      g += `<line class="${Math.abs(v) < step / 1e6 ? 'zero' : 'grid'}" x1="${PAD.l}" x2="${w - PAD.r}" y1="${Y(v)}" y2="${Y(v)}"/>` +
+           `<text class="tick" x="${PAD.l - 8}" y="${Y(v) + 4}" text-anchor="end">${usd(v, true).replace('.00', '')}</text>`;
+    const nx = Math.max(2, Math.floor((w - PAD.l) / 110)), fmt = x1 - x0 <= 2 * 86400 ? hour : day;
+    for (let j = 0; j <= nx; j++) {
+      const t = x0 + (x1 - x0) * j / nx;
+      g += `<text class="tick" x="${X(t)}" y="${H - 6}" text-anchor="${j === 0 ? 'start' : j === nx ? 'end' : 'middle'}">${fmt.format(t * 1000)}</text>`;
+    }
+    const pts = xs.map((t, j) => `${X(t).toFixed(1)},${Y(ys[j]).toFixed(1)}`);
+    const area = `M${X(x0)},${Y(0)} L${pts.join(' L')} L${X(xs[xs.length - 1])},${Y(0)} Z`;
+    const end = ys[ys.length - 1];
+    svg.setAttribute('viewBox', `0 0 ${w} ${H}`);
+    svg.innerHTML = g + `<path class="area" d="${area}"/><polyline class="line" points="${pts.join(' ')}"/>` +
+      `<circle class="end${live ? ' live' : ''}" r="4" cx="${X(xs[xs.length - 1])}" cy="${Y(end)}"/>` +
+      `<g class="hover" visibility="hidden"><line class="cross" y1="${PAD.t}" y2="${H - PAD.b}"/><circle class="dot" r="3.5"/></g>`;
+    svg.setAttribute('aria-label', `The pairs' P/L ${LABEL[period]}: ${usd(end, true)}`);
+    big.className = 'pnl-v ' + tone(end); big.textContent = usd(end, true);
+    sub.textContent = period === 'ALL' ? `all pairs, both venues, since ${day.format(x0 * 1000)}` : LABEL[period];
+    geo = { i0, xs, ys, X, Y, base };
+  };
+  const names = D.book_names || {};
+  const show = e => {
+    if (!geo) return;
+    const r = svg.getBoundingClientRect(), x = (e.clientX - r.left) / r.width * W();
+    let j = 0;
+    for (let k = 1; k < geo.xs.length; k++) if (Math.abs(geo.X(geo.xs[k]) - x) < Math.abs(geo.X(geo.xs[j]) - x)) j = k;
+    const i = geo.i0 + j, hv = svg.querySelector('.hover'), px = geo.X(geo.xs[j]), py = geo.Y(geo.ys[j]);
+    hv.setAttribute('visibility', 'visible');
+    hv.querySelector('line').setAttribute('x1', px); hv.querySelector('line').setAttribute('x2', px);
+    hv.querySelector('circle').setAttribute('cx', px); hv.querySelector('circle').setAttribute('cy', py);
+    const by = keys.map(k => [k, BY[k][i] - BY[k][geo.i0]]).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+    tip.innerHTML = `<span class="t">${when.format(T[i] * 1000)}${live && i === T.length - 1 ? ' · live' : ''}</span>` +
+      `<span class="r"><b>All pairs</b><b class="${tone(geo.ys[j])}">${usd(geo.ys[j], true)}</b></span>` +
+      by.map(([k, v]) => `<span class="r"><span>${names[k] || k}</span><span class="${tone(v)}">${usd(v, true)}</span></span>`).join('');
+    tip.hidden = false;
+    const tw = tip.offsetWidth;
+    tip.style.left = Math.min(Math.max(px / W() * r.width - tw / 2, 0), r.width - tw) + 'px';
+  };
+  svg.addEventListener('pointermove', show);
+  svg.addEventListener('pointerdown', show);
+  svg.addEventListener('pointerleave', () => { tip.hidden = true; const hv = svg.querySelector('.hover'); if (hv) hv.setAttribute('visibility', 'hidden'); });
+  for (const b of tabs) b.addEventListener('click', () => {
+    period = b.dataset.k;
+    tabs.forEach(x => x.setAttribute('aria-selected', String(x === b)));
+    draw();
+  });
+  addEventListener('resize', () => draw());
+  // Refresh: live marks for the legs held (Kalshi's YES midpoint, the side's own Polymarket midpoint), the last point
+  // replaced by P/L at them, and the rows redone. A leg without a live quote keeps the build's mark.
+  window.pairsLive = (kq, pq) => {
+    const marks = new Map();
+    for (const k of keys) for (const l of B.legs[k] || []) {
+      if (l.v === 'k' && kq && kq.get(l.id)) {
+        const q = kq.get(l.id);
+        let y = null;
+        if (q.result === 'yes' || q.result === 'no') y = q.result === 'yes' ? 1 : 0;
+        else if (q.yes_bid != null && q.yes_ask != null && q.yes_bid > 0 && q.yes_ask < 1 && q.yes_bid <= q.yes_ask) y = (q.yes_bid + q.yes_ask) / 2;
+        if (y != null) marks.set(l.id, l.side === 'NO' ? 1 - y : y);
+      } else if (l.v === 'p' && pq && pq.get(l.id)) {
+        const b = pq.get(l.id);
+        if (b.bid != null && b.ask != null && b.ask >= b.bid) marks.set(l.id, (b.bid + b.ask) / 2);
+      }
+    }
+    if (!marks.size) return;
+    live = true;
+    const now = Math.floor(Date.now() / 1000), last = T.length - 1;
+    const vals = Object.fromEntries(keys.map(k => [k, (B.legs[k] || []).length ? plNow(k, marks) : BY[k][last]]));
+    const tot = keys.reduce((s, k) => s + vals[k], 0);
+    if (liveAt) { T[last] = now; TOT[last] = tot; keys.forEach(k => BY[k][last] = vals[k]); }  // the last refresh's point
+    else { T.push(now); TOT.push(tot); keys.forEach(k => BY[k].push(vals[k])); }
+    liveAt = now;
+    rows(marks);
+    draw();
+  };
+  rows(new Map());
+  draw();
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(draw);
+})();
+</script>
 <script>
 (() => {
   const D = JSON.parse(document.getElementById('pairs-data').textContent);
@@ -3960,7 +4451,8 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
     return { yes_bid: y && y[0], no_bid: n && n[0], yes_ask: one(n), no_ask: one(y), yes_bid_size: y && y[1], yes_ask_size: n && n[1] };
   };
   const kalshi = async () => {
-    const parts = await Promise.all(chunks([...new Set(D.pairs.map(e => e.ticker))], 50).map(async c => {
+    const held = Object.keys((D.book || {}).legs || {});  // the pairs you hold, for their P/L (PNL_JS)
+    const parts = await Promise.all(chunks([...new Set(D.pairs.map(e => e.ticker).concat(held))], 50).map(async c => {
       const r = await fetch(`${D.proxy}?limit=100&tickers=${c.map(encodeURIComponent).join(',')}`, { cache: 'no-store' });
       if (!r.ok) throw new Error(`Kalshi answered ${r.status}`);
       return (await r.json()).markets || [];
@@ -3979,7 +4471,8 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
     return out;
   };
   const poly = async () => {
-    const toks = [...new Set(D.pairs.map(e => e.tok).filter(Boolean))];
+    const mine = Object.values((D.book || {}).legs || {}).flat().filter(l => l.v === 'p').map(l => l.id);  // your legs' own books
+    const toks = [...new Set(D.pairs.map(e => e.tok).filter(Boolean).concat(mine))];
     const parts = await Promise.all(chunks(toks, 100).map(async c => {
       const r = await fetch('https://clob.polymarket.com/books', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                                                   body: JSON.stringify(c.map(t => ({ token_id: t }))) });
@@ -4000,6 +4493,7 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
     let nk = 0, np = 0;
     if (k.status === 'fulfilled') for (const e of D.pairs) { const q = k.value.get(e.ticker); if (q) { e.kq = q; nk++; } }
     if (p.status === 'fulfilled') for (const e of D.pairs) { const q = e.tok && p.value.get(e.tok); if (q) { e.pq = q; np++; } }
+    if (window.pairsLive) window.pairsLive(k.status === 'fulfilled' ? k.value : null, p.status === 'fulfilled' ? p.value : null);
     moved = new Map();
     for (const e of D.pairs) {
       const a = before.get(key(e)), w = econ(e).best, b = w && w.cost;
@@ -4492,8 +4986,12 @@ REFRESH_JS = r"""
       showMoves(moves, by.size);
       document.dispatchEvent(new CustomEvent('hunt:refreshed'));  // SORT_JS re-sorts the positions at the new figures
       when.textContent = t.slice(0, 5);
-      const known = new Set(tokens), outside = pos ? [...pos.keys()].filter(k => !known.has(k)).length : 0;
-      const posNote = !pos ? 'positions unavailable' : `${pos.size} positions` + (outside ? `, ${outside} not in the hunt until the next build` : '');
+      // a pair's Polymarket legs (data-paired) are on the pairs page, not in the hunt
+      const known = new Set(tokens), paired = new Set((btn.dataset.paired || '').split(',').filter(Boolean));
+      const inPairs = pos ? [...pos.keys()].filter(k => paired.has(k)).length : 0;
+      const outside = pos ? [...pos.keys()].filter(k => !known.has(k) && !paired.has(k)).length : 0;
+      const posNote = !pos ? 'positions unavailable' : `${pos.size - inPairs} positions` + (inPairs ? ` and ${inPairs} pair legs` : '') +
+        (outside ? `, ${outside} not in the hunt until the next build` : '');
       stamp.textContent = `Live prices at ${t} (page built ${btn.dataset.built}, ${by.size} of ${tokens.length} books, ${posNote})`;
       lbl.textContent = 'Refresh';
     } catch (err) {

@@ -150,10 +150,13 @@ def moves(times, legs, span, share=QUIET):
 
 
 class Book:
-    """Every position the wallet has held: share count and cash over time, and a price for any moment."""
+    """Every position the wallet has held: share count and cash over time, and a price for any moment. The tokens in
+    `exclude` (a cross-venue pair's Polymarket legs) are kept apart: total() and drivers() leave them out and paired()
+    is their P/L alone."""
 
-    def __init__(self, get, pages, wallet, now):
+    def __init__(self, get, pages, wallet, now, exclude=()):
         self.now = now
+        self.exclude = set(exclude)
         self.labels = load_labels()
         self.pages = lambda url: retrying(pages, url, tries=6)
         act = self.pages(f'{DATA}/activity?user={wallet}&limit=500')
@@ -221,13 +224,19 @@ class Book:
         return h, c, p, c + (h * p if abs(h) > 1e-6 and p is not None else 0.0)
 
     def total(self, t):
-        """Every position's P/L together at time t."""
-        return sum(self.state(tok, t)[3] for tok in self.events)
+        """Every position's P/L together at time t, the pairs' legs left out."""
+        return sum(self.state(tok, t)[3] for tok in self.events if tok not in self.exclude)
+
+    def paired(self, t):
+        """The pairs' Polymarket legs' P/L together at time t."""
+        return sum(self.state(tok, t)[3] for tok in self.events if tok in self.exclude)
 
     def drivers(self, t0, t1):
-        """Positions ranked by how much their P/L changed between t0 and t1."""
+        """Positions ranked by how much their P/L changed between t0 and t1, the pairs' legs left out."""
         out = []
         for tok, events in self.events.items():
+            if tok in self.exclude:
+                continue
             h0, _, p0, v0 = self.state(tok, t0)
             h1, _, p1, v1 = self.state(tok, t1)
             if abs(v1 - v0) < 0.005:
@@ -297,18 +306,34 @@ def tail_note(book, tail):
                 at=mid[0], v=mid[1])
 
 
-def build(get, pages, wallet, now):
-    """Chart data per period: the line, the headline change and the labelled swings."""
+def without_pairs(points, book):
+    """Polymarket's line less the pairs' Polymarket legs (Book.paired()): each recorded value less their P/L at the
+    hour it was recorded, so the hours that repeat a value still repeat it. Before the first pair the line is as is."""
+    off, block = 0.0, None
+    for x in points:
+        if x['source_block'] != block:
+            block, off = x['source_block'], book.paired(x['timestamp'])
+        x['trade_pnl'] -= off
+
+
+def build(get, pages, wallet, now, exclude=()):
+    """Chart data per period: the line, the headline change and the labelled swings. `exclude`: the tokens of the
+    pairs' Polymarket legs, whose P/L the line leaves out (the pairs page has it)."""
     points = retrying(get, f'{DATA}/user-pnl?user={wallet}&interval=all&fidelity=1h')['data']['points']
     points = [x for x in points if x.get('trade_pnl') is not None]
+    try:
+        book = Book(get, pages, wallet, now, exclude)
+    except Exception as e:  # the line still stands without the positions behind it
+        print(f'  pnl: swings left unexplained ({type(e).__name__}: {e})' + ('; the pairs stay in the line' if exclude else ''))
+        book = None
+    pairs_out = bool(exclude and book)
+    if pairs_out:
+        without_pairs(points, book)
+        print(f"  pnl: {len(book.exclude & set(book.events))} pair legs left out of the line, "
+              f"{book.paired(now):+,.2f} of P/L now")
     first_t, last_t, last_v = points[0]['timestamp'], points[-1]['timestamp'], points[-1]['trade_pnl']
     snaps = snapshots(points)
     recorded, rec_v = snaps[-1]  # the API's last new value; the hourly points after it repeat it
-    try:
-        book = Book(get, pages, wallet, now)
-    except Exception as e:  # the line still stands without the positions behind it
-        print(f'  pnl: swings left unexplained ({type(e).__name__}: {e})')
-        book = None
     # Once that value is STALE the line carries on as an estimate, hour by hour to now: the last value, moved by what
     # every position has done since (the wallet's fills and the Data API's prices, as for the swings). On 1-15 Nov
     # that matched each step the API later recorded to $8 typically, $32 at most. Without the positions it is held.
@@ -385,7 +410,8 @@ def build(get, pages, wallet, now):
                 line.append((nxt[0] - HOUR, v - base))
         fills = [(max(ta, start), tb) for ta, (tb, _) in sorted(gaps.items()) if tb > start]
         out.append(dict(key=key, label=label, t0=start, t1=tail[-1][0] if tail else last_t, change=last_v - base,
-                        line=line, notes=notes, recorded=recorded, tail=tail_p, est=bool(tail and book), fills=fills))
+                        line=line, notes=notes, recorded=recorded, tail=tail_p, est=bool(tail and book), fills=fills,
+                        pairs_out=pairs_out))
     return out
 
 
@@ -393,6 +419,8 @@ CSS = """
 .pnl { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 20px 20px 16px; display: grid; gap: 14px; min-width: 0; }
 .pnl-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: start; gap: 10px 24px; }
 .pnl h2 { margin: 0 0 2px; }
+.pnl-pairs { font: 500 12.5px var(--body); color: var(--muted); margin-left: 8px; letter-spacing: 0; vertical-align: 2px; }
+a.pnl-pairs { color: var(--accent); }
 .pnl-v { font-family: var(--mono); font-size: 28px; font-weight: 500; letter-spacing: -.02em; }
 .pnl-k { font-size: 13px; color: var(--muted); margin-left: 10px; }
 .pnl-ctl { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 14px; }
@@ -958,10 +986,14 @@ JS = r"""
       const p = price(tok, t);
       return [h, p, c + (Math.abs(h) > 1e-6 && p != null ? h * p : 0)];
     };
-    const total = t => { let s = 0; for (const tok of events.keys()) s += state(tok, t)[2]; return s; };  // all positions' P/L
-    return { total, drivers(t0, t1) {  // positions ranked by how much their P/L changed between t0 and t1
+    // all positions' P/L, the pairs' Polymarket legs (cfg.exclude) left out; paired: theirs alone
+    const ex = new Set(cfg.exclude || []);
+    const sum = (t, pairs) => { let s = 0; for (const tok of events.keys()) if (ex.has(tok) === pairs) s += state(tok, t)[2]; return s; };
+    const total = t => sum(t, false), paired = t => sum(t, true);
+    return { total, paired, ex, drivers(t0, t1) {  // positions ranked by how much their P/L changed between t0 and t1
       const out = [];
       for (const [tok, evs] of events) {
+        if (ex.has(tok)) continue;
         let [h0, p0, v0] = state(tok, t0), [h1, p1, v1] = state(tok, t1);
         if (Math.abs(v1 - v0) < 0.005) continue;
         const a = meta.get(tok);
@@ -999,6 +1031,14 @@ JS = r"""
       makeBook(now, progress).catch(e => { console.warn(`pnl: swings left unexplained (${e.message})`); return null; }),
     ]);
     const points = res.data.points.filter(x => x.trade_pnl != null);
+    // without_pairs(): each recorded value less the pairs' legs' P/L at the hour it was recorded
+    const pairsOut = !!(book && (cfg.exclude || []).length);
+    if (pairsOut) {
+      let off = 0, blk = {};
+      for (const x of points) { if (x.source_block !== blk) { blk = x.source_block; off = book.paired(x.timestamp); } x.trade_pnl -= off; }
+    }
+    const tag = document.querySelector('#pnl .pnl-pairs');
+    if (tag && !pairsOut) { tag.removeAttribute('href'); tag.textContent = 'Pairs included'; tag.title = "The rebuild of the pairs' legs failed, so their P/L is still in the line"; }
     const firstT = points[0].timestamp, lastT = points[points.length - 1].timestamp, lastV = points[points.length - 1].trade_pnl;
     const snaps = [];  // the hours on which the API recorded a new value
     let block = {};
@@ -1107,14 +1147,15 @@ JS = r"""
 """
 
 
-def section(get, pages, wallet, now):
-    """The Profit/Loss card: period tabs, the annotated chart and the list of swings under it."""
-    return render(build(get, pages, wallet, now), wallet)
+def section(get, pages, wallet, now, exclude=()):
+    """The Profit/Loss card: period tabs, the annotated chart and the list of swings under it. `exclude`: the pairs'
+    Polymarket legs, left out."""
+    return render(build(get, pages, wallet, now, exclude), wallet, exclude)
 
 
-def refresh_config(wallet):
+def refresh_config(wallet, exclude=()):
     """What the menu's Refresh needs to redo build() in the browser: the same constants, rules and names."""
-    return dict(wallet=wallet, periods=PERIODS, swing=SWING, quiet=QUIET, moveMin=MOVE_MIN, maxNotes=MAX_NOTES, maxDrivers=MAX_DRIVERS,
+    return dict(wallet=wallet, exclude=sorted(exclude), periods=PERIODS, swing=SWING, quiet=QUIET, moveMin=MOVE_MIN, maxNotes=MAX_NOTES, maxDrivers=MAX_DRIVERS,
                 driverMin=DRIVER_MIN, stale=STALE, tailDrivers=TAIL_DRIVERS, workers=WORKERS, fine=FINE, fillSteps=FILL_STEPS,
                 fillPoints=FILL_POINTS, fillMiss=FILL_MISS, nameMax=NAME_MAX, dangling=sorted(DANGLING), deadline=DEADLINE.pattern,
                 tighter=TIGHTER, preposition=PREPOSITION.pattern, labels=load_labels())
@@ -1124,7 +1165,7 @@ def as_json(x):
     return json.dumps(x, separators=(",", ":")).replace("<", chr(92) + "u003c")
 
 
-def render(periods, wallet):
+def render(periods, wallet, exclude=()):
     whole = periods[-1]
     data = []
     for p in periods:
@@ -1154,13 +1195,19 @@ def render(periods, wallet):
     tabs = ''.join(f'<button type="button" role="tab" data-k="{p["key"]}" aria-selected="{"true" if p["key"] == "1D" else "false"}">'
                    f'{p["key"]}</button>' for p in periods)
     refresh = '<span class="pnl-status" aria-live="polite"></span>'  # filled when the menu's Refresh redraws the card
+    # the pairs' legs are out of the line; the pairs page has their P/L (with the Kalshi legs)
+    pairs = (f'<a class="pnl-pairs" href="/pairs/#pairs-pnl" title="Polymarket\'s P/L less the {len(exclude)} Polymarket '
+             'positions hedged on Kalshi; the pairs page has the pairs\' own P/L, both venues">Pairs left out →</a>'
+             if exclude and whole.get('pairs_out') else
+             '<span class="pnl-pairs" title="The rebuild of the pairs\' legs failed, so their P/L is still in the line">'
+             'Pairs included</span>' if exclude else '')
     return (f'<section class="pnl" id="pnl" aria-label="Profit and loss">'
-            f'<div class="pnl-head"><div><h2>Profit/Loss</h2><span class="pnl-v"></span><span class="pnl-k"></span><span class="pnl-est"></span></div>'
+            f'<div class="pnl-head"><div><h2>Profit/Loss {pairs}</h2><span class="pnl-v"></span><span class="pnl-k"></span><span class="pnl-est"></span></div>'
             f'<div class="pnl-ctl">{refresh}<div class="pnl-tabs" role="tablist" aria-label="Period">{tabs}</div></div></div>'
             '<div class="pnl-plot"><svg role="img"></svg><div class="pnl-tip" hidden></div></div>'
             '<ol class="pnl-notes"></ol>'
             f'<script type="application/json" id="pnl-data">{as_json(data)}</script>'
-            f'<script type="application/json" id="pnl-cfg">{as_json(refresh_config(wallet))}</script>'
+            f'<script type="application/json" id="pnl-cfg">{as_json(refresh_config(wallet, exclude))}</script>'
             f'<style>{CSS}</style><script>{JS}</script></section>')
 
 
