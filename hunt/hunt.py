@@ -4160,6 +4160,7 @@ h2 { font-family: var(--display); font-weight: 700; font-size: 22px; line-height
 .pnl-tip { position: absolute; top: -8px; transform: translateY(-100%); pointer-events: none; z-index: 3; background: var(--surface);
   border: 1px solid var(--rule); border-radius: 8px; padding: 8px 10px; font: 12px var(--mono); white-space: nowrap;
   box-shadow: 0 6px 18px rgb(0 0 0 / .1); display: grid; gap: 2px; }
+.pnl-tip[hidden] { display: none; }  /* display: grid above would otherwise show the empty tip over the card's head */
 .pnl-tip .t { color: var(--muted); }
 .pnl-tip .r { display: flex; justify-content: space-between; gap: 16px; }
 #mine td.mkt { min-width: 300px; }
