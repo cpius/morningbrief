@@ -169,9 +169,9 @@ Edge/σ, Depth and Rec from the books (`REFRESH_JS`'s `pick()`).
     python3 hunt/hunt.py set|drop|add|note ...   # judgement: fair values, reasons, new picks, "what changed" lines
     python3 hunt/hunt.py ingest   # full review: read the research subagents' fair values, print MISSING/FLAG/BOOK DIFF
     python3 hunt/hunt.py smart    # smart-money share (top-20 holders scored by leaderboard PnL)
-    python3 hunt/hunt.py kpeek|kset ...   # Kalshi: a market's rules, prices and twin; confirm or reject its review
+    python3 hunt/hunt.py kpeek|kset ...   # Kalshi: a market's rules, prices, twin and related markets; confirm or reject its review
     python3 hunt/hunt.py kcheck   # Kalshi: the pairs whose rules the routine should check today, closest to paying first
-    python3 hunt/hunt.py pair <ticker> <market id> --rel ... --why ...   # a Kalshi position hedges a held one (--drop forgets it)
+    python3 hunt/hunt.py pair <ticker> <market id> --rel ... --why ...   # a Kalshi position hedges a held one, one leg (--drop forgets it)
     python3 hunt/hunt.py build    # hunt/work/section.html (refresh.py puts it on the brief), site/hunt/*.json
 
 ### Full review
@@ -216,15 +216,26 @@ is on Polymarket, so Kalshi picks stay out of the book (no positions, smart mone
    must overlap by half, which keeps "Kentucky Democratic primary: Newsom" off "Newsom wins the nomination" (98 twins on
    22 Nov). A Kalshi event goes into the batch right after its twins' Polymarket event; a twin that lands in another
    batch travels as `twin_question`/`twin_rules`.
-3. The reviewer prices Kalshi markets like the rest and adds `"twin": "same" | "wider" | "narrower" | "different"`:
-   whether the two resolve alike, or the Kalshi YES covers more cases (wider) or fewer (narrower).
+   Since 5 Dec 2026 `kalshi.related()` also proposes up to three related Polymarket markets for each Kalshi market:
+   the same subject in a different shape, such as one bucket of a Polymarket count ladder against a Kalshi threshold
+   (Mads's Starship pair: Kalshi "another Starship launch before Jan 1, 2027" YES against Polymarket's "less than 5
+   Starship launches reach space in 2026" YES, an either pair, and its "5–6" NO, a wider one). Their event titles must share at least `RELATED_TOPIC` (70%) of the shorter one's topic words
+   weighted by rarity (numbers left out), every named subject of one must be on the other, the ends must be within 7
+   days, and some way round must cost under $1 with both fees at the scan's prices. About 50 Kalshi markets get about
+   60 related markets a night. They travel in the Kalshi row's `related` list.
+3. The reviewer prices Kalshi markets like the rest and adds `"twin": "same" | "wider" | "narrower" | "either" |
+   "exclusive" | "different"`: whether the two resolve alike, the Kalshi YES covers more cases (wider) or fewer
+   (narrower), one of the two YES always comes true (either), or the two YES can't both come true (exclusive). For the
+   related markets it adds `"related": {"<Polymarket id>": "<relation>"}` the same way.
 4. `ingest` prints `KFLAG` (a Kalshi side clears 30% a year and +3% at Kalshi's ask plus its fee, the fair value 5¢ or
    more off Kalshi's mid), `PAIR` (a Kalshi leg plus the opposite Polymarket leg that together pay at least $1 whatever
    happens, for 1% or more under $1 after both fees and 10% a year: same rules either way round, a wider YES with the
-   narrower one's NO) and `CHEAPER` (a book pick whose same-rules twin costs less on Kalshi). The routine checks them
-   with `kpeek` and records `kset K:<ticker> --fair <YES> --twin <rel> --why ...` or `kset ... --reject <why>`.
+   narrower one's NO, either with YES + YES, exclusive with NO + NO; a related market's PAIR line names it with
+   `--pid`) and `CHEAPER` (a book pick whose same-rules twin costs less on Kalshi). The routine checks them
+   with `kpeek` and records `kset K:<ticker> --fair <YES> --twin <rel> --why ...` or `kset ... --reject <why>`
+   (a related market's pair: `kset K:<ticker> --pid <id> --rel <rel> --why ...`, or `--pid <id> --reject <why>`).
    Then `kcheck` lists the other pairs worth a rules check (below), which the routine confirms with
-   `kset K:<ticker> --twin <rel> --why ...` (no `--fair`: the rules only).
+   `kset K:<ticker> --twin <rel> --why ...` (no `--fair`: the rules only) or the `--pid` form.
 5. `build` fetches live Kalshi and Polymarket prices for those and renders the Kalshi part (tab "Kalshi"): pairs,
    Kalshi picks (at most 40), and book picks that are cheaper on Kalshi, each marked Checked or Reviewer only.
 
@@ -244,28 +255,35 @@ Kalshi NO on `KXLUTNICKOUT-26SEP-27APR01` against 150 Polymarket YES on "Lutnick
   PEM). The key is Ed25519; requests are signed with the `cryptography` package when it is installed and with the RFC
   8032 code in kalshi.py otherwise (checked equal). Without a key, or if Kalshi doesn't answer, the run prints
   `KALSHI ACCOUNT no key` / `unavailable` and the pairs show as of the last read (`st['kpos']`).
-- **Pairing.** `st['pairs']` maps a Kalshi ticker to the held Polymarket market it hedges and how the Kalshi YES
-  compares with the Polymarket YES (`same`, `wider`, `narrower`). A Kalshi position pairs itself (`PAIR NEW`) when the
-  scan's twin for it is a held market and the review's twin relation makes the held sides pay at least $1 together
-  (`pair_ok`: Kalshi NO + Polymarket YES needs same or narrower, Kalshi YES + Polymarket NO same or wider). Anything
-  else prints `KALSHI UNPAIRED`; the routine checks the rules and records it with `pair`, or an entry in
+- **Pairing.** `st['pairs']` maps a Kalshi ticker to its legs (`held_legs()`): the held Polymarket markets it hedges,
+  each with how the Kalshi YES compares with that Polymarket YES (`same`, `wider`, `narrower`, `either`, `exclusive`).
+  Since 5 Dec 2026 one Kalshi position can hedge several Polymarket positions (the Starship pair: 1,195 Kalshi YES
+  against Polymarket "<5" YES and "5–6" NO); a record from before then becomes a one-leg pair. A held market joins a
+  Kalshi position by itself (`PAIR NEW`) when it is the scan's twin or a related market for it and the review's
+  relation makes the held sides pay at least $1 together (`pair_ok`, by `PAIR_WAYS`). Anything else prints
+  `KALSHI UNPAIRED`; the routine checks the rules and records each leg with `pair`, or an entry in
   `hunt/updates.json` does (`{"id": "<Polymarket market id>", "at": ..., "why": ..., "pair": {"kalshi": "<ticker>",
-  "rel": "narrower"}}`). `PAIR BROKEN` means only one leg is still held, `PAIR WRONG WAY` that the held sides don't
-  hedge under the recorded rules.
-- **Judging it as one position.** `pair_econ` counts the matched pairs n = min(both sizes), their cost (both legs with
-  their fees; Polymarket's position cost has no fee in it, so its taker fee is added), the n dollars they are sure to
-  pay at the later end ("locked"), and what both legs sell for now: the Kalshi leg into its bids less Kalshi's taker
-  fee, the Polymarket leg into its bids, both within `SELL_DEPTH`. Rec (`pair_advice`): **Pair, hold** while holding on
-  still earns `PAIR_ANN` (10%) a year over selling both; **Pair converged, unwind** below that; **Pair unbalanced** when
-  the legs differ by a contract and more than 1%. A paired leg's own fair value plays no part, so the brief never calls
-  one leg of a hedge a sell.
-- **On the page.** In the Positions table the paired row has a "Pair: Kalshi NO 150 @ 0.61" badge, Fair reads "Pair",
+  "rel": "narrower"}}`). `pair <ticker> <id> --drop` drops one leg and `pair <ticker> --drop` the pair; neither comes
+  back by itself (`st['pair_drops']`). `PAIR BROKEN` means only one venue's side is still held, `PAIR LEG CLOSED` that
+  one Polymarket leg was sold while the others stand, `PAIR WRONG WAY` that a held side doesn't hedge under the
+  recorded rules, `PAIR OVER` that the Polymarket legs hold more than the Kalshi contracts.
+- **Judging it as one position.** `pair_econ` shares the Kalshi contracts among the Polymarket legs pro rata (a leg's
+  matched count n = its size × min(1, Kalshi count ÷ all the legs' shares)) and counts this leg's share of the cost
+  (both sides with their fees; Polymarket's position cost has no fee in it, so its taker fee is added), the n dollars
+  it is sure to pay at the later end ("locked"), and what both sides sell for now: the Kalshi leg into its bids (all
+  the matched contracts at once) less Kalshi's taker fee, the Polymarket leg into its bids, both within `SELL_DEPTH`.
+  Rec (`pair_advice`): **Pair, hold** while holding on still earns `PAIR_ANN` (10%) a year over selling both; **Pair
+  converged, unwind** below that; **Pair unbalanced** when Kalshi's count and the Polymarket legs' total differ by a
+  contract and more than 1%. A paired leg's own fair value plays no part, so the brief never calls one leg of a hedge
+  a sell.
+- **On the page.** In the Positions table the paired row has a "Pair: Kalshi NO 150 @ 0.61" badge ("895 of 1,195"
+  where the Kalshi position hedges several legs), Fair reads "Pair",
   Rec, Hold vs sell, Per yr and $ edge are the pair's, and the line under it tells the pair in words. Value, 24h and the
   P/L chart still count only the Polymarket leg. Refresh redoes the Polymarket leg at live prices and keeps the Kalshi
   leg's built sell price (Kalshi's API sends browsers no CORS headers; the pairs page below gets round that through
   the site's own `/kalshi-api/markets`). The Kalshi tab opens with
-  "Your pairs" (both legs, cost, pays at least, locked, sell now, left, Rec), and a candidate pair you hold is tagged
-  Held. `summary.json` has `pairs` and `kalshi_account`.
+  "Your pairs" (one row per Kalshi position with every Polymarket leg it hedges: cost, pays at least, locked, sell
+  now, left, Rec), and a candidate pair you hold is tagged Held. `summary.json` has `pairs` and `kalshi_account`.
 
 ### All pairs (`pair_list`, `pairs_page`, `/pairs/`)
 
@@ -273,14 +291,15 @@ Since 3 Dec 2026 (Mads's request) every pair the scan finds has a page of its ow
 whether it pays or not, so the morning finds them and Refresh re-prices them during the day. The brief's top menu links
 it ("All pairs ↗"), and so does the Kalshi part.
 
-- **Which pairs.** `pair_list()` keeps `st['twinpairs']` (by Kalshi ticker): every scan twin whose review found the
-  rules `same`, `wider` or `narrower` (a `different` twin is no pair, and a twin not reviewed yet waits), plus the pairs
-  you hold. An entry keeps its first day and the last scan that matched it (`seen`), so a pair that drops out of one
+- **Which pairs.** `pair_list()` keeps `st['twinpairs']` by pair key (`pair_key()`: the Kalshi ticker for a market
+  and its twin, `<ticker>|<Polymarket id>` for a market and a related one): every scan twin or related market whose
+  review found the rules `same`, `wider`, `narrower`, `either` or `exclusive` (`different` is no pair, and one not
+  reviewed yet waits; related ones are tagged "Related market"), plus the pairs you hold. An entry keeps its first day and the last scan that matched it (`seen`), so a pair that drops out of one
   morning's scan (its spread left the bars) stays, tagged "Last seen". It goes once the later of its two ends has
   passed, `PAIRS_KEEP_DAYS` (30) after it was last seen, or when a review calls the rules different.
 - **The page.** `build` writes `site/pairs/index.html` with the pairs as a JSON block, at prices fetched during the build
-  (Kalshi's quotes, Polymarket's books, and each twin's YES token from Gamma). Its script works out, for each pair, both
-  ways round where the rules allow, at the best asks: each leg with its fee, the cost, return, yearly rate to the later
+  (Kalshi's quotes, Polymarket's books, and each twin's YES token from Gamma). Its script works out, for each pair, every
+  way round its relation allows, at the best asks: each leg with its fee, the cost, return, yearly rate to the later
   end and size (the smaller of the two best asks' sizes); the row shows the cheaper way and the other way's cost under it.
   Sorted by Per yr; the heads sort, "Under $1 only" filters, a green edge marks the pairs that make `PAIR_MIN` and
   `PAIR_ANN`, dim rows cost $1 or more.
@@ -291,8 +310,8 @@ it ("All pairs ↗"), and so does the Kalshi part.
   A deploy built some other way than `deploy.body()` must carry the same `vercel.json`, or the page falls back to the
   build's Kalshi prices. Moved costs flash and show the change in cents.
 - **Checked.** A pair is Checked when the routine itself read both rule texts that morning and confirmed the relation:
-  a full `kset` (with `--fair`) or a rules-only one (`kset K:<ticker> --twin same|wider|narrower|different --why ...`,
-  which leaves the reviewer's fair value unconfirmed, so it adds no Kalshi pick). Otherwise it is Reviewer only. A check
+  a full `kset` (with `--fair`) or a rules-only one (`kset K:<ticker> --twin same|wider|narrower|either|exclusive|different --why ...`,
+  which leaves the reviewer's fair value unconfirmed, so it adds no Kalshi pick; `--pid <id>` for a related market's pair). Otherwise it is Reviewer only. A check
   lasts a day: `ingest` replaces each Kalshi review with the night's new one, so the routine checks again each morning.
   The pair bot trades only checked pairs, so since 5 Dec 2026 step 6c2 of the routine works through `kcheck` after the
   PAIR lines: every pair not checked or rejected that Mads holds (`st['pairs']`), that the paper bot holds (its
@@ -310,10 +329,12 @@ minutes) and keeps its log on the `bot-log` branch: `LOG.md` to read, `log.jsonl
 pairs, halt). It commits only when something happens, plus about once an hour so `LOG.md` shows the last check.
 
 - **Rules** (the docstring of `bot/pairbot.py` has them all): buy only, never sell; only pairs the routine checked and
-  didn't reject, the way round their rules allow; one buy per pair and nothing in a market you already hold (no top-ups);
+  didn't reject, the way round their rules allow (since 5 Dec also either YES + YES and exclusive NO + NO, for related
+  markets); one buy per pair, at most one pair on any one Kalshi or Polymarket market, the best yearly rate first, and
+  nothing in a market you already hold (no top-ups);
   every pair bought makes 2% to resolution after both fees and 30% a year at the last pair's price; full order books,
   levels under one share or contract passed over; only free cash (Polymarket pUSD in the wallet, Kalshi cash, less open
-  paper pairs), no other cap; no new pair within 2 days of an end. New pairs need Mads's approval (`bot/approved.json`);
+  paper pairs), no other cap; no new pair within 2 days of an end. New pairs need Mads's approval (`bot/approved.json`, by pair key);
   on paper, a pair without it is logged "awaiting approval".
 - **Halts** (no new pairs until `halt` is deleted from `state.json` on `bot-log`): 3 checks in a row without prices or
   cash, or the nightly review changing an open paper pair's relation, check or rejection.

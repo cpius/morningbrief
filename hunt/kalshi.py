@@ -10,8 +10,14 @@ lines) and `build` (the hunt's Kalshi part). Nothing here buys anything. Only th
 Matching is by words and dates: the words of the event title and outcome, weighted by how rare they are across both
 venues (a name like "hegseth" counts for much more than "trump"), and end dates within MATCH_DAYS of each other. A
 match only proposes a twin: the research subagent reads both rule texts and says whether they ask the same thing
-("same"), whether the Kalshi YES covers more cases ("wider") or fewer ("narrower"), or "different". Only same, wider and
-narrower twins make a cross-venue pair.
+("same"), whether the Kalshi YES covers more cases ("wider") or fewer ("narrower"), whether one of the two YES always
+comes true ("either") or both never can ("exclusive"), or "different". Every relation but "different" makes a
+cross-venue pair (hunt.PAIR_WAYS says which sides).
+
+Besides its twin, a Kalshi market can have related Polymarket markets (related()): the same topic, a different question,
+such as "SpaceX launches Starship flight 16 before Jan 1" against "fewer than 5 Starship launches reach space in 2026".
+They are reviewed the same way and pair the same way; a pair of related markets is often the cheap one, because each
+venue prices its own question.
 
 The account part (credentials(), portfolio(), sell_ladder()) reads the owner's own open Kalshi positions, so the brief
 can treat a Polymarket position hedged on Kalshi as one pair. It signs GET requests with a read-only API key (Ed25519)
@@ -38,6 +44,9 @@ TAKER = 0.07          # Kalshi's taker fee per contract: TAKER x fee_multiplier 
 MATCH_DAYS = 7        # twins end within this many days of each other ...
 MATCH_SCORE = 0.5     # ... their words other than the outcome's overlap at least this much (see match()) ...
 SUBJECT_COVER = 0.8   # ... and the outcome's own words (a name) appear on the other side
+RELATED_TOPIC = 0.7   # a related market (related()): its event title shares this much of the shorter title's topic ...
+RELATED_MAX = 3       # ... at most this many per Kalshi market, the closest first ...
+RELATED_GATE = 1.0    # ... and some way round of the two costs less than this, both fees in, at the scan's prices
 
 
 def backoff(e, i):
@@ -238,6 +247,77 @@ def match(kalshi, poly):
                 best = (pid, round(score, 3))
         if best:
             out[k['id']] = best
+    return out
+
+
+def topic(*texts):
+    """words() without the numbers and ordinal endings, which differ between ladder rungs, and with "-ches" plurals
+    folded ("launches" -> "launch"): what a title is about."""
+    return {re.sub(r'(ch|sh|x|ss)e$', r'\1', t) for t in words(*texts) if not re.fullmatch(r'\d+(?:\.\d+)?%?|st|nd|rd|th', t)}
+
+
+def cheapest_way(k, p):
+    """The cheapest of the four ways to buy one side of Kalshi market k and one side of Polymarket market p (both
+    fees in), or None without asks. k: a slim Kalshi market; p: dict(bid, ask, fee) of the Polymarket YES."""
+    ka = dict(YES=k.get('yes_ask'), NO=k.get('no_ask') or (1 - k['yes_bid'] if k.get('yes_bid') else None))
+    pa = dict(YES=p.get('ask'), NO=1 - p['bid'] if p.get('bid') else None)
+    costs = [cost(x, k.get('mult', 1)) + y + (p.get('fee') or 0) * y * (1 - y)
+             for x in ka.values() for y in pa.values() if x and y and 0 < x < 1 and 0 < y < 1]
+    return min(costs) if costs else None
+
+
+def related(kalshi, poly, twins):
+    """Propose related Polymarket markets for each Kalshi market: the same topic, a question that may differ.
+
+    kalshi, poly: as for match() (poly also with bid, ask, fee); twins: match()'s answer, whose twin is left out.
+    Returns {Kalshi id: [(Polymarket id, score)]}, at most RELATED_MAX each, closest first. A related market must:
+      - end within MATCH_DAYS;
+      - have an event title on the same topic: the words of the two titles (topic()) overlap by at least RELATED_TOPIC
+        of the shorter one's weight (rarer words weigh more, as in match());
+      - share the subject where there is one: a named outcome ("Marco Rubio") appears, by weight, at least
+        SUBJECT_COVER on the other side, so one candidate is never related to another; a number or a date is no
+        subject, so the rungs of two ladders can relate;
+      - make some way round of the two cost less than RELATED_GATE at the scan's prices: a pair that can't be bought
+        under $1 needs no review.
+    This only proposes: the reviewer says how the rules relate, and most proposals are "different"."""
+    kt = {k['id']: topic(k['title']) for k in kalshi}
+    pt = {p['id']: topic(p['title']) for p in poly}
+    kd = {k['id']: topic(k['title'], k['sub'], k['option'], k['q']) for k in kalshi}
+    pd = {p['id']: topic(p['title'], p['q'], p['g']) for p in poly}
+    ks = {k['id']: topic(k['option']) for k in kalshi}
+    ps = {p['id']: topic(p['g']) for p in poly}
+    df = Counter(t for d in list(kd.values()) + list(pd.values()) for t in d)
+    n = len(kd) + len(pd)
+    idf = {t: math.log(n / c) for t, c in df.items()}
+    w = lambda ws: sum(idf.get(t, 0) for t in ws)
+    index = defaultdict(set)
+    for pid, d in pt.items():
+        for t in d:
+            index[t].add(pid)
+    pm = {p['id']: p for p in poly}
+    pend = {p['id']: datetime.date.fromisoformat(p['end']) for p in poly if p.get('end')}
+    out = {}
+    for k in kalshi:
+        kid, title = k['id'], kt[k['id']]
+        end = datetime.date.fromisoformat(k['end'])
+        twin = (twins.get(kid) or (None,))[0]
+        found = []
+        for pid in set().union(*(index[t] for t in title if idf.get(t, 0) >= 3)) if title else ():
+            if pid == twin or pid not in pend or abs((end - pend[pid]).days) > MATCH_DAYS:
+                continue
+            score = w(title & pt[pid]) / (min(w(title), w(pt[pid])) or 1)
+            if score < RELATED_TOPIC:
+                continue
+            if (ks[kid] and w(ks[kid] & pd[pid]) < SUBJECT_COVER * w(ks[kid])) or \
+                    (ps[pid] and w(ps[pid] & kd[kid]) < SUBJECT_COVER * w(ps[pid])):
+                continue
+            c = cheapest_way(k, pm[pid])
+            if c is None or c >= RELATED_GATE:
+                continue
+            found.append((pid, round(score, 3), c))
+        if found:
+            found.sort(key=lambda x: (-x[1], x[2], x[0]))
+            out[kid] = [(pid, score) for pid, score, _ in found[:RELATED_MAX]]
     return out
 
 
