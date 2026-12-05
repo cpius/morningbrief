@@ -350,6 +350,15 @@ it ("All pairs ↗"), and so does the Kalshi part.
   end and size (the smaller of the two best asks' sizes); the row shows the cheaper way and the other way's cost under it.
   Sorted by Per yr; the heads sort, "Under $1 only" filters, a green edge marks the pairs that make `PAIR_MIN` and
   `PAIR_ANN`, dim rows cost $1 or more.
+- **Depth rows.** Since 5 Dec 2026 (Mads's request: "more depth at a worse ROI") each pair under $1 has rows under its
+  best asks, going further down both books: the build keeps `PAIR_DEPTH` (12) ask levels a side of every leg
+  (`kalshi.quotes(.., depth)` reads every market's order book, `kalshi.ladder()`; `poly_books(.., depth)`; as `ya`/`na`
+  in each pair's `kq`/`pq` on the page only, never in `st['twinpairs']`), and the script walks the two ladders
+  together, each step taking as many pairs as the smaller of its two levels has left. A row shows both levels with
+  fees (grey: a level carried on from the row above), that step's cost, return and yearly rate, the average cost and
+  return of every pair down to it, and in Size how many pairs that is and what they cost. Rows stop below $1 (to three
+  decimals); steps of less than `PAIR_MIN_LOT` are passed over but counted. A Depth menu sets 0/3/5/10 rows (5 by
+  default, kept in localStorage). Refresh reads every Kalshi market's book through `/kalshi-api/markets/orderbooks`.
 - **Refresh.** The page fetches both venues once on opening and again on each click: Polymarket's books from its CLOB,
   Kalshi's quotes from the site's own `/kalshi-api/markets`. Kalshi's API sends browsers no CORS headers, so the
   deployment's `vercel.json` (`deploy.VERCEL_JSON`, added to every deploy by `deploy.body()`; it isn't a file under

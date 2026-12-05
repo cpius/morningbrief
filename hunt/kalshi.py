@@ -321,11 +321,12 @@ def related(kalshi, poly, twins):
     return out
 
 
-def quotes(tickers, min_size=0):
+def quotes(tickers, min_size=0, depth=0):
     """Live prices for some Kalshi markets: {ticker: dict(yes_bid, yes_ask, no_bid, no_ask, yes_bid_size, yes_ask_size,
     status, result)}. A NO ask is a YES bid the other way round, so its size is yes_bid_size. With min_size, a best
     level holding fewer contracts than that is passed over: those markets' books are read and the best level of at
-    least min_size is quoted instead (none left: no quote on that side)."""
+    least min_size is quoted instead (none left: no quote on that side). With depth, every market's book is read and
+    each quote also carries its asks on both sides (ladder(): ya, na, at most depth levels each)."""
     out, tickers = {}, sorted(set(tickers))
     for i in range(0, len(tickers), 50):
         part = ','.join(tickers[i:i + 50])
@@ -336,8 +337,9 @@ def quotes(tickers, min_size=0):
                                     status=m.get('status'), result=m.get('result') or '')
     thin = [t for t, q in out.items() if min_size and any(q[s] and q[s] < min_size for s in ('yes_bid_size', 'yes_ask_size'))]
     try:
-        for t, book in books(thin).items():
-            out[t].update(top(book, min_size))
+        for t, book in books(sorted(out) if depth else thin).items():
+            if t in out:  # with depth the book's best levels are quoted, so they agree with its ladder
+                out[t].update(top(book, min_size), **(ladder(book, min_size, depth) if depth else {}))
     except Exception as ex:  # those keep Kalshi's own best level
         print(f'kalshi: order books unavailable ({ex!r})')
     return out
@@ -363,6 +365,15 @@ def top(book, min_size=0):
     (yb, ybs), (nb, nbs) = best(book.get('yes_dollars')), best(book.get('no_dollars'))
     one = lambda x: round(1 - x, 4) if x is not None else None
     return dict(yes_bid=yb, no_bid=nb, yes_ask=one(nb), no_ask=one(yb), yes_bid_size=ybs, yes_ask_size=nbs)
+
+
+def ladder(book, min_size=0, depth=10):
+    """The asks of an order book (books()) on each side, best first, at most depth levels, passing over levels of fewer
+    than min_size contracts: dict(ya=[[price, size], ...], na=[...]). A YES ask is 1 − a NO bid, with its size."""
+    def asks(levels):
+        ok = sorted(((_f(p), _f(s)) for p, s in levels or [] if _f(p) and (_f(s) or 0) >= max(min_size, 1e-9)), reverse=True)
+        return [[round(1 - p, 4), s] for p, s in ok[:depth]]
+    return dict(ya=asks(book.get('no_dollars')), na=asks(book.get('yes_dollars')))
 
 
 
