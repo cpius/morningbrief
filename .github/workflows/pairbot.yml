@@ -3,7 +3,8 @@ name: Pair bot (paper)
 # orders. The log (LOG.md, log.jsonl, state.json) lives on the bot-log branch; the rules are in bot/pairbot.py.
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    # :02, :07, … rather than :00, :05, …: GitHub drops scheduled runs most often at the top of the hour.
+    - cron: '2-57/5 * * * *'
   workflow_dispatch:
 permissions:
   contents: write
