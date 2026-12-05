@@ -80,8 +80,8 @@ tr.late td.gap b { color: var(--warn-ink); }
 <div class="kicker">Pair bot · paper trading</div>
 <h1>Runs</h1>
 <p class="note">Every check the pair bot made on GitHub Actions, newest first (the last 100, about 8 hours at one every 5
-minutes). GitHub's 5-minute schedule isn't exact, so <b>Gap</b> shows how long it really was since the run before; gaps over
-15 minutes are marked. <b>Log</b> links the commit when a run saved something to the paper log. <b>Console ↗</b> opens the
+minutes). A Vercel cron starts it every 5 minutes; GitHub's own schedule fires now and then as a backup. <b>Gap</b> shows how
+long it really was since the run before; gaps over 15 minutes are marked. <b>Log</b> links the commit when a run saved something to the paper log. <b>Console ↗</b> opens the
 run's own output on GitHub. <a href="/bot/">← Paper log</a></p>
 <div class="bar">
   <button type="button" class="refresh" id="refresh" title="Read the runs again from GitHub"><span aria-hidden="true">↻</span><span class="lbl">Refresh</span></button>
@@ -105,7 +105,8 @@ Without signing in, GitHub allows 60 reads an hour from one network; this page u
     ? `GitHub's limit of 60 reads an hour from this network is used up until ${new Date(1000 * +r.headers.get('x-ratelimit-reset')).toLocaleTimeString('en-GB', { timeZone: 'Europe/Copenhagen', hour: '2-digit', minute: '2-digit' })}`
     : `GitHub answered ${r.status}`;
   const get = async url => { const r = await fetch(url, { cache: 'no-store' }); if (!r.ok) throw new Error(why(r)); return r.json(); };
-  const TRIG = { schedule: 'Scheduled', workflow_dispatch: 'Started by hand', push: 'Test (push)' };
+  const TRIG = { schedule: 'GitHub schedule', workflow_dispatch: 'Started by hand', push: 'Test (push)' };
+  const cron = r => r.event === 'workflow_dispatch' && /Vercel cron/.test(r.display_title || '');
   const mins = ms => ms < 60000 ? `${Math.round(ms / 1000)} s` : `${(ms / 60000).toFixed(ms < 600000 ? 1 : 0)} min`;
   const median = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
   const btn = $('#refresh');
@@ -122,16 +123,16 @@ Without signing in, GitHub allows 60 reads an hour from one network; this page u
       $('#runs').innerHTML = runs.map(r => {
         const done = r.status === 'completed', ok = done && r.conclusion === 'success';
         const res = !done ? 'Running' : ok ? 'Success' : (r.conclusion || r.status).replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
-        return `<tr class="${r.gap != null && r.gap > 15 * 60000 ? 'late' : ''}"><td class="l">${cph(r.t0)}</td><td class="l">${esc(TRIG[r.event] || r.event)}</td>
+        return `<tr class="${r.gap != null && r.gap > 15 * 60000 ? 'late' : ''}"><td class="l">${cph(r.t0)}</td><td class="l">${esc(cron(r) ? 'Vercel cron' : TRIG[r.event] || r.event)}</td>
 <td class="l ${!done ? 'run' : ok ? 'ok' : 'bad'}"><b>${esc(res)}</b>${r.run_attempt > 1 ? `<div class="sub">attempt ${r.run_attempt}</div>` : ''}</td>
 <td>${done ? mins(r.t1 - r.t0) : '–'}</td><td class="gap">${r.gap != null ? `<b>${mins(r.gap)}</b>` : '–'}</td>
 <td class="l">${r.saved ? `<a href="${esc(r.saved.url)}">saved ↗</a>` : '<span class="sub">–</span>'}</td>
 <td class="l"><a href="${esc(r.html_url)}">Console ↗</a></td></tr>`;
       }).join('') || '<tr><td class="empty" colspan="7">No runs yet.</td></tr>';
-      const day = runs.filter(r => r.t0 >= Date.now() - 864e5), sched = day.filter(r => r.event === 'schedule');
+      const day = runs.filter(r => r.t0 >= Date.now() - 864e5), sched = day.filter(r => r.event === 'schedule' || cron(r));
       const gaps = sched.map(r => r.gap).filter(g => g != null), failed = day.filter(r => r.status === 'completed' && r.conclusion !== 'success').length;
       $('#sum').innerHTML = `Last 24 h: <b>${day.length}</b> runs, <b>${failed}</b> failed` + (gaps.length
-        ? ` · scheduled gap median <b>${mins(median(gaps))}</b>, longest <b>${mins(Math.max(...gaps))}</b>` : '');
+        ? ` · timed runs' gap median <b>${mins(median(gaps))}</b>, longest <b>${mins(Math.max(...gaps))}</b>` : '');
     } else $('#runs').innerHTML = `<tr><td class="empty" colspan="7">Couldn't read the runs: ${esc(rs.reason.message)}</td></tr>`;
     $('#at').textContent = `Read at ${new Date().toLocaleTimeString('en-GB', { timeZone: 'Europe/Copenhagen', hour: '2-digit', minute: '2-digit' })}`
       + (errs.length ? ` · ${[...new Set(errs)].join('; ')}` : '');

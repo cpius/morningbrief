@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Pair bot, paper trading: every 5 minutes (GitHub Actions, .github/workflows/pairbot.yml) it reads the pairs the
+"""Pair bot, paper trading: every 5 minutes (GitHub Actions, .github/workflows/pairbot.yml, started by
+Vercel's cron through /api/kick) it reads the pairs the
 nightly scan identified (the live /pairs/ page), prices them on both order books and logs the pair trades it would
 make. It places no orders and holds no trading key.
 

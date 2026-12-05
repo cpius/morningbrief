@@ -750,7 +750,8 @@ def pull_site():
     files = {(p[4:] if p.startswith('src/') else p): u for p, u in files.items()}
     if 'index.html' not in files:
         sys.exit(f'production deployment {dpl} lists no index.html: {sorted(files)[:5]}')
-    keep = {p for p in files if not p.startswith('deep/') and p != 'vercel.json'}  # deploy.body() adds vercel.json
+    # deploy.body() adds vercel.json and api/ (the pair bot's start function; fetching its path would call it)
+    keep = {p for p in files if not p.startswith(('deep/', 'api/')) and p != 'vercel.json'}
     for p in sorted(keep):
         path = os.path.join(SITE, p)
         if os.path.exists(path):

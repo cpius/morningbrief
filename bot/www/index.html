@@ -77,7 +77,7 @@ footer { margin-top: 30px; padding-top: 14px; border-top: 1px solid var(--rule);
 <a class="back" href="/">← Morning brief</a>
 <div class="kicker">Pair bot · paper trading</div>
 <h1>Paper log</h1>
-<p class="note">No orders are placed. Every 5 minutes (GitHub sometimes runs it less often) the bot prices the
+<p class="note">No orders are placed. Every 5 minutes (a Vercel cron starts it on GitHub Actions) the bot prices the
 routine-checked pairs from <a href="/pairs/">All pairs</a> on both order books and logs the pair trades it would make:
 buy only, one buy per pair, at least 2% to resolution after fees and 30% a year at the last pair's price, free cash only.
 New pairs would need your approval; until then they read <b>awaiting approval</b>.
