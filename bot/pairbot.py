@@ -9,8 +9,12 @@ The rules, agreed with Mads on 5 Dec 2026:
 - Buys only, never sells. A pair bought is held to resolution, whatever happens to the legs.
 - Only pairs the nightly identifier lists on /pairs/, only those the routine checked itself and didn't reject, and only
   the way round their rules allow: same rules either way, Kalshi YES wider with Polymarket NO, Kalshi YES narrower
-  (Polymarket YES wider) with Kalshi NO + Polymarket YES.
-- One buy per pair, ever: no top-ups, and nothing in a market you already hold on either venue.
+  (Polymarket YES wider) with Kalshi NO + Polymarket YES, and (since 5 Dec 2026, for related markets) one YES always
+  true with YES + YES, the two YES never both true with NO + NO.
+- One buy per pair, ever: no top-ups, and nothing in a market you already hold on either venue. A pair is keyed by
+  its Kalshi ticker and Polymarket market (the page's `key`): a Kalshi market can pair with its twin and with related
+  Polymarket markets, but the bot buys at most one pair on any one Kalshi market and any one Polymarket market, ever.
+  When several qualify at once, the best yearly rate goes first.
 - Every pair bought must make at least MIN_TOT to resolution after both fees and MIN_ANN a year (to the later end plus
   SETTLE_DAYS, over at least MIN_DAYS), at the price of the last pair bought, not the average.
 - Prices from both full order books, passing over levels of less than one share or contract. Kalshi's fee is
@@ -18,8 +22,9 @@ The rules, agreed with Mads on 5 Dec 2026:
   A Polymarket order needs the market's orderMinSize in shares and at least $1.
 - Only free cash, no top-ups: Polymarket's pUSD in the wallet and Kalshi's cash balance, less what open paper pairs
   tie up. No cap per pair beyond that. Out of cash on either venue: no trade.
-- New pairs need Mads's approval (bot/approved.json). While paper trading, a pair that qualifies without it is logged
-  as bought "awaiting approval", as if he had said yes.
+- New pairs need Mads's approval (bot/approved.json, "tickers": pair keys; a Kalshi ticker alone is the pair with
+  its twin, "<ticker>|<Polymarket id>" one with a related market). While paper trading, a pair that qualifies without
+  it is logged as bought "awaiting approval", as if he had said yes.
 - The thinner leg goes first (the venue with less depth at the prices used); the paper log fills both at one snapshot.
 - Halts, cleared by hand (delete "halt" from state.json on the bot-log branch): FAIL_HALT checks in a row that can't
   get prices or cash, or the nightly review changing an open paper pair's rules relation, check or rejection.
@@ -161,19 +166,28 @@ def days_left(e, t):
     return (at(later) - t).total_seconds() / 86400 + SETTLE_DAYS, (at(earlier) - t).total_seconds() / 86400
 
 
+WAYS = {'same': [('YES', 'NO'), ('NO', 'YES')], 'wider': [('YES', 'NO')], 'narrower': [('NO', 'YES')],
+        'either': [('YES', 'YES')], 'exclusive': [('NO', 'NO')]}  # as PAIR_WAYS in hunt/hunt.py
+
+
 def ways(e):
     """The ways round the pair's rules allow: (Kalshi side, Polymarket side)."""
-    return {'same': [('YES', 'NO'), ('NO', 'YES')], 'wider': [('YES', 'NO')], 'narrower': [('NO', 'YES')]}.get(e['rel'], [])
+    return WAYS.get(e['rel'], [])
+
+
+def key(e):
+    """A pair's key: the page's (hunt.py pair_key()), or its Kalshi ticker for a pair from before keys (a twin)."""
+    return e.get('key') or e['ticker']
 
 
 def why_not(e, done, toks, tickers, t):
-    """Why pair e can't be bought now, or None."""
+    """Why pair e can't be bought now, or None. done: (Kalshi tickers, Polymarket ids) of every paper pair so far."""
     if not e.get('checked') or e.get('rejected'):
         return 'not checked by the routine' if not e.get('rejected') else 'rejected by the routine'
     if not ways(e):
         return f"rules relation {e.get('rel')!r}"
-    if e['ticker'] in done:
-        return 'bought before (no top-ups)'
+    if e['ticker'] in done[0] or str(e['pid']) in done[1]:
+        return 'a pair on one of its markets bought before (no top-ups)'
     if e.get('held') or (tickers and e['ticker'] in tickers) or e.get('tok') in toks:
         return 'you hold it (no top-ups)'
     if e.get('pclosed') or (e.get('kq') or {}).get('status') not in (None, '', 'active', 'open'):
@@ -259,7 +273,7 @@ def price(e, books, kbooks, t, kcash, pcash):
         if not n:
             continue
         cost = kspend + pspend
-        rec = dict(ticker=e['ticker'], pid=e['pid'], tok=e['tok'], kname=e['kname'], pname=e['pname'], kurl=e['kurl'],
+        rec = dict(key=key(e), kind=e.get('kind') or 'twin', ticker=e['ticker'], pid=e['pid'], tok=e['tok'], kname=e['kname'], pname=e['pname'], kurl=e['kurl'],
                    purl=e['purl'], rel=e['rel'], checked=e.get('checked'), rejected=e.get('rejected'), kside=kside,
                    pside=pside, n=n, kfills=merge(kf), pfills=merge(pf), kcost=round(kspend, 4), pcost=round(pspend, 4),
                    cost=round(cost, 4), tot=n / cost - 1, ann=(n / cost - 1) * 365 / max(days, MIN_DAYS),
@@ -313,7 +327,7 @@ def check(data):
     t = now()
     sp, lp, mp = (os.path.join(data, f) for f in ('state.json', 'log.jsonl', 'LOG.md'))
     st = load(sp, {'pairs': [], 'fails': 0, 'halt': None, 'saved': None, 'since': t.isoformat(timespec='seconds')})
-    approved = set(load(APPROVED, {}).get('tickers') or [])
+    approved = set(load(APPROVED, {}).get('tickers') or [])  # pair keys
     events = []
 
     def event(kind, **kw):
@@ -329,7 +343,7 @@ def check(data):
         if creds and kc is None:
             raise RuntimeError("Kalshi didn't give the cash balance")
         toks, tickers = held(creds)
-        done = {r['ticker'] for r in st['pairs']}
+        done = ({r['ticker'] for r in st['pairs']}, {str(r['pid']) for r in st['pairs']})
         cands = [e for e in D['pairs'] if not why_not(e, done, toks, tickers, t)]
         books = poly_books(sorted({e['tok'] for e in cands})) if cands else {}
         kbooks = kalshi.books(sorted({e['ticker'] for e in cands})) if cands else {}
@@ -346,15 +360,15 @@ def check(data):
         return finish(st, events, t, sp, lp, mp, force=True)
     recovered, st['fails'] = bool(st.get('fails')), 0
 
-    page = {e['ticker']: e for e in D['pairs']}
+    page = {key(e): e for e in D['pairs']}
     for r in open_pairs:  # the nightly review changed its mind about a pair we hold: stop and look
-        e = page.get(r['ticker'])
+        e = page.get(key(r))
         if e and (e['rel'], bool(e.get('checked')), e.get('rejected')) != (r['rel'], bool(r.get('checked')), r.get('rejected')):
             if not st.get('halt'):
                 st['halt'] = dict(at=t.isoformat(timespec='seconds'),
-                                  why=f"the nightly review changed {r['ticker']}: {r['rel']} → {e['rel']}, "
+                                  why=f"the nightly review changed {key(r)}: {r['rel']} → {e['rel']}, "
                                       f"checked {r.get('checked')} → {e.get('checked')}, rejected {e.get('rejected')!r}")
-                event('halt', why=st['halt']['why'], ticker=r['ticker'])
+                event('halt', why=st['halt']['why'], ticker=key(r))
 
     if open_pairs and (not st.get('settled_at') or (t - datetime.datetime.fromisoformat(st['settled_at'])).total_seconds() >= HEARTBEAT):
         st['settled_at'] = t.isoformat(timespec='seconds')
@@ -372,22 +386,29 @@ def check(data):
     tied_p = sum(r['pcost'] for r in open_pairs)
     kfree = None if kc is None else max(0.0, kc - tied_k)
     pfree = max(0.0, pc - tied_p)
-    closest = None
+    closest, ready = None, []
     for e in cands:
         rec, near = price(e, books, kbooks, t, kfree, pfree)
         if near and (closest is None or near[0] < closest['unit']):
-            closest = dict(unit=round(near[0], 4), ticker=e['ticker'], kname=e['kname'], kside=near[1], pside=near[2],
+            closest = dict(unit=round(near[0], 4), ticker=key(e), kname=e['kname'], kside=near[1], pside=near[2],
                            tot=1 / near[0] - 1, ann=(1 / near[0] - 1) * 365 / max(near[3], MIN_DAYS))
-        if not rec or st.get('halt') or rec['ticker'] in {r['ticker'] for r in st['pairs']}:
+        if rec:
+            ready.append((rec['ann'], e))
+    # the best yearly rate first; each priced again with the cash the ones before it left, and none on a market
+    # (Kalshi or Polymarket) that has a paper pair already
+    for _, e in sorted(ready, key=lambda x: -x[0]):
+        rec = price(e, books, kbooks, t, kfree, pfree)[0]
+        if (not rec or st.get('halt') or rec['ticker'] in {r['ticker'] for r in st['pairs']}
+                or str(rec['pid']) in {str(r['pid']) for r in st['pairs']}):
             continue
         ms = min_size(e['pid'])
         if rec['n'] < max(ms, MIN_LOT) or rec['pcost'] < POLY_MIN_USD:
-            print(f"skip {e['ticker']}: only {rec['n']:g} pairs (Polymarket needs {ms:g} shares and $1)")
+            print(f"skip {key(e)}: only {rec['n']:g} pairs (Polymarket needs {ms:g} shares and $1)")
             continue
-        rec.update(at=t.isoformat(timespec='seconds'), status='open', approved=e['ticker'] in approved,
+        rec.update(at=t.isoformat(timespec='seconds'), status='open', approved=key(e) in approved,
                    kalshi_cash_checked=kc is not None)
         st['pairs'].append(rec)
-        event('buy', **{k: rec[k] for k in ('ticker', 'kside', 'pside', 'n', 'cost', 'tot', 'ann', 'approved')})
+        event('buy', **{k: rec[k] for k in ('key', 'ticker', 'pid', 'kside', 'pside', 'n', 'cost', 'tot', 'ann', 'approved')})
         kfree = None if kfree is None else max(0.0, kfree - rec['kcost'])
         pfree = max(0.0, pfree - rec['pcost'])
     st['view'] = dict(at=t.isoformat(timespec='seconds'), pairs=len(D['pairs']), eligible=len(cands), built=D.get('at'),
