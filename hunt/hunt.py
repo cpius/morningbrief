@@ -112,6 +112,7 @@ KALSHI_SHOW = 40        # the Kalshi part lists at most this many Kalshi picks
 CHEAPER_MIN = 0.01      # a book pick is "cheaper on Kalshi" from this much a share less, fees included
 PAIRS_KEEP_DAYS = 30    # the pairs page keeps a pair this long after a scan last matched it
 KALSHI_PROXY = '/kalshi-api/markets'  # the site forwards this to Kalshi's /markets (deploy.VERCEL_JSON) for the pairs page
+PAIR_MIN_LOT = 1        # the pairs page passes over book levels of less than one share or contract
 SMART_PNL = 50_000      # all-time PnL that counts as smart money
 SMART_MIN_USD = 300     # hide the smart-money share below this much smart money
 WALLET_TTL_DAYS = 30
@@ -1566,16 +1567,18 @@ def pair_list(st):
     return reg
 
 
-def poly_books(tokens):
-    """Polymarket's best bid and ask with their sizes, for some tokens: {token: dict(bid, ask, bid_size, ask_size)}."""
+def poly_books(tokens, min_size=0):
+    """Polymarket's best bid and ask with their sizes, for some tokens: {token: dict(bid, ask, bid_size, ask_size)}.
+    Levels of fewer than min_size shares are passed over."""
     out = {}
     for i in range(0, len(tokens), 100):
         body = json.dumps([{'token_id': t} for t in tokens[i:i + 100]]).encode()
         req = urllib.request.Request(f'{CLOB}/books', data=body, headers={**UA, 'Content-Type': 'application/json'})
         with urllib.request.urlopen(req, timeout=30) as r:
             for b in json.loads(r.read()):
-                bids = sorted(((float(x['price']), float(x['size'])) for x in b.get('bids') or []), reverse=True)
-                asks = sorted((float(x['price']), float(x['size'])) for x in b.get('asks') or [])
+                bids = sorted(((float(x['price']), float(x['size'])) for x in b.get('bids') or []
+                               if float(x['size']) >= min_size), reverse=True)
+                asks = sorted((float(x['price']), float(x['size'])) for x in b.get('asks') or [] if float(x['size']) >= min_size)
                 out[b['asset_id']] = dict(bid=bids[0][0] if bids else None, bid_size=bids[0][1] if bids else None,
                                           ask=asks[0][0] if asks else None, ask_size=asks[0][1] if asks else None)
     return out
@@ -1618,7 +1621,7 @@ def pairs_page(st):
     if not reg:
         return reg
     try:
-        live = kalshi.quotes(list(reg))
+        live = kalshi.quotes(list(reg), PAIR_MIN_LOT)
         for tk, e in reg.items():
             if tk in live:
                 e['kq'] = live[tk]
@@ -1638,7 +1641,7 @@ def pairs_page(st):
             if len(toks) == 2:
                 e['tok'] = toks[outs.index('Yes')] if 'Yes' in outs else toks[0]  # the YES token
             e['pclosed'] = bool(m.get('closed'))
-        bk = poly_books(sorted({e['tok'] for e in reg.values() if e.get('tok')}))
+        bk = poly_books(sorted({e['tok'] for e in reg.values() if e.get('tok')}), PAIR_MIN_LOT)
         for e in reg.values():
             if e.get('tok') in bk:
                 e['pq'] = bk[e['tok']]
@@ -1646,7 +1649,7 @@ def pairs_page(st):
         print(f"pairs: Polymarket prices unavailable ({ex!r}); the page opens with the scan's")
     rows = sorted(reg.values(), key=lambda e: ((pair_cost(e) or (9,))[0], e['ticker']))
     data = dict(at=at_now(), day=str(TODAY), taker=kalshi.TAKER, min_tot=PAIR_MIN, min_ann=PAIR_ANN, rel_text=REL_TEXT,
-                min_days=ANN_MIN_DAYS, proxy=KALSHI_PROXY, pairs=rows)
+                min_days=ANN_MIN_DAYS, proxy=KALSHI_PROXY, min_lot=PAIR_MIN_LOT, pairs=rows)
     os.makedirs(PAIRS_SITE, exist_ok=True)
     blob = json.dumps(data, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
     with open(os.path.join(PAIRS_SITE, 'index.html'), 'w') as fh:
@@ -3506,7 +3509,8 @@ whose rules the daily review found the same, or one YES covering more cases than
 the opposite Polymarket side pays at least $1 whatever happens, as long as both rule texts resolve as read (a wider YES
 pairs with the other venue's NO and pays $2 if only it comes true). <b>Cost</b> is both best asks with their taker fees
 (Kalshi 7% × p × (1 − p) a contract, Polymarket the market's own rate), the cheaper way round where both work.
-<b>Size</b> is how many pairs those two asks hold. <b>Per yr</b> counts to the later of the two ends. A green edge marks
+<b>Size</b> is how many pairs those two asks hold. Book levels of less than one share or contract are passed over,
+so the best ask is the best one with at least that much behind it. <b>Per yr</b> counts to the later of the two ends. A green edge marks
 a pair that makes 1% and 10% a year; <b>Reviewer only</b> means the routine hasn't re-read the rules itself.</p>
 <div class="bar">
   <button type="button" id="pairs-refresh" title="Fetch both legs' order books again: Kalshi's quotes and Polymarket's books"><span aria-hidden="true">↻</span><span class="lbl">Refresh</span><span class="when"></span></button>
@@ -3516,8 +3520,8 @@ a pair that makes 1% and 10% a year; <b>Reviewer only</b> means the routine hasn
 </div>
 <div class="box"><table id="pairs">
 <thead><tr><th class="n">#</th><th class="mkt">Pair</th>
-<th title="The Kalshi side to buy and its best ask; under it the cost with Kalshi's fee and the contracts at that ask">Kalshi leg</th>
-<th title="The opposite Polymarket side and its best ask (a NO costs 1 − the YES bid); under it the cost with its fee and the shares at that ask">Polymarket leg</th>
+<th title="The Kalshi side to buy and its best ask of at least one contract; under it the cost with Kalshi's fee and the contracts at that ask">Kalshi leg</th>
+<th title="The opposite Polymarket side and its best ask of at least one share (a NO costs 1 − the YES bid); under it the cost with its fee and the shares at that ask">Polymarket leg</th>
 <th data-sort="cost" data-first="asc" title="Both legs with their fees: the pair pays at least $1">Cost</th>
 <th data-sort="tot" data-first="desc" title="1 ÷ cost − 1, held to the end">Return</th>
 <th data-sort="ann" data-first="desc" aria-sort="descending" title="Return ÷ years to the later end (at least 14 days)">Per yr ▾</th>
@@ -3630,15 +3634,32 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
   }));
   only.addEventListener('change', render);
   const chunks = (a, n) => { const o = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
+  const LOT = D.min_lot ?? 1;  // book levels of less than this many shares or contracts are passed over
+  // Kalshi's /markets gives only each market's best level. Where that holds less than LOT, its order book (bids on
+  // each side, best last) gives the best level that holds LOT; an ask is 1 − the other side's bid.
+  const ktop = b => {
+    const best = lv => (lv || []).map(([p, s]) => [+p, +s]).filter(([p, s]) => p > 0 && s >= LOT).reduce((a, x) => !a || x[0] > a[0] ? x : a, null);
+    const y = best(b.yes_dollars), n = best(b.no_dollars), one = x => x ? +(1 - x[0]).toFixed(4) : null;
+    return { yes_bid: y && y[0], no_bid: n && n[0], yes_ask: one(n), no_ask: one(y), yes_bid_size: y && y[1], yes_ask_size: n && n[1] };
+  };
   const kalshi = async () => {
     const parts = await Promise.all(chunks(D.pairs.map(e => e.ticker), 50).map(async c => {
       const r = await fetch(`${D.proxy}?limit=100&tickers=${c.map(encodeURIComponent).join(',')}`, { cache: 'no-store' });
       if (!r.ok) throw new Error(`Kalshi answered ${r.status}`);
       return (await r.json()).markets || [];
     }));
-    return new Map(parts.flat().map(m => [m.ticker, {
+    const out = new Map(parts.flat().map(m => [m.ticker, {
       yes_bid: num(m.yes_bid_dollars), yes_ask: num(m.yes_ask_dollars), no_bid: num(m.no_bid_dollars), no_ask: num(m.no_ask_dollars),
       yes_bid_size: num(m.yes_bid_size_fp), yes_ask_size: num(m.yes_ask_size_fp), status: m.status, result: m.result || '' }]));
+    const thin = [...out].filter(([, q]) => [q.yes_bid_size, q.yes_ask_size].some(s => s != null && s < LOT)).map(([t]) => t);
+    await Promise.all(chunks(thin, 50).map(async c => {
+      try {
+        const r = await fetch(`${D.proxy}/orderbooks?${c.map(t => 'tickers=' + encodeURIComponent(t)).join('&')}`, { cache: 'no-store' });
+        if (!r.ok) return;
+        for (const b of (await r.json()).orderbooks || []) if (out.has(b.ticker)) Object.assign(out.get(b.ticker), ktop(b.orderbook_fp || {}));
+      } catch (_) { /* those keep Kalshi's own best level */ }
+    }));
+    return out;
   };
   const poly = async () => {
     const toks = [...new Set(D.pairs.map(e => e.tok).filter(Boolean))];
@@ -3649,8 +3670,8 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
       return r.json();
     }));
     return new Map(parts.flat().map(b => {
-      const bids = (b.bids || []).map(o => [+o.price, +o.size]).sort((x, y) => y[0] - x[0]);
-      const asks = (b.asks || []).map(o => [+o.price, +o.size]).sort((x, y) => x[0] - y[0]);
+      const bids = (b.bids || []).map(o => [+o.price, +o.size]).filter(o => o[1] >= LOT).sort((x, y) => y[0] - x[0]);
+      const asks = (b.asks || []).map(o => [+o.price, +o.size]).filter(o => o[1] >= LOT).sort((x, y) => x[0] - y[0]);
       return [b.asset_id, { bid: bids.length ? bids[0][0] : null, bid_size: bids.length ? bids[0][1] : null,
                             ask: asks.length ? asks[0][0] : null, ask_size: asks.length ? asks[0][1] : null }];
     }));
