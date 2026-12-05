@@ -175,7 +175,9 @@ Edge/σ, Depth and Rec from the books (`REFRESH_JS`'s `pick()`).
                                   # (every candidate event, new ones marked) and the full review's batches
     python3 hunt/hunt.py peek <event>   # a candidate event: markets, prices, rules
     python3 hunt/hunt.py set|drop|add|note ...   # judgement: fair values, reasons, new picks, "what changed" lines
-    python3 hunt/hunt.py ingest   # full review: read the research subagents' fair values, print MISSING/FLAG/BOOK DIFF
+    python3 hunt/hunt.py ingest   # full review: read the research subagents' fair values, print MISSING/FLAG/BOOK DIFF,
+                                  # write the deep checks
+    python3 hunt/hunt.py verify   # deep checks: read their fair values, print ADD/NO EDGE/BOOK SET/BOOK KEEP/UNCHECKED
     python3 hunt/hunt.py smart    # smart-money share (top-20 holders scored by leaderboard PnL)
     python3 hunt/hunt.py kpeek|kset ...   # Kalshi: a market's rules, prices, twin and related markets; confirm or reject its review
     python3 hunt/hunt.py kcheck   # Kalshi: the pairs whose rules the routine should check today, closest to paying first
@@ -184,30 +186,56 @@ Edge/σ, Depth and Rec from the books (`REFRESH_JS`'s `pick()`).
 
 ### Full review
 
-Every candidate market is researched every day, not only new events: about 2,200 markets in about 970 events
-(7 Nov 2026). A candidate is a live market with a spread of 15¢ or less, a YES price of 5–95¢ and 4–900 days to go,
+Every candidate market is researched every day, not only new events: about 3,300 markets in about 1,380 events,
+Kalshi's included (5 Dec 2026). A candidate is a live market with a spread of 15¢ or less, a YES price of 5–95¢ and 4–900 days to go,
 in an event under one of the swept tags that isn't sports, crypto or noise (`candidate_markets`, `NOISE`). Count
 words ("how many", "number of") are noise in a market's question but not in its event's title, so a ladder like "How
 many Starship launches reach space in 2026?" stays in: its "less than 5" rung is a nothing-ever-happens bet.
 
-1. `scan` splits them into `hunt/work/batches/bNNN.json` (15 events or 30 markets each, nearest end first) and lists
-   them in `hunt/work/batches/index.json`. Each market carries its rules, prices, its last review and, if it is in the
-   book, the book's side and fair value. Events tagged `recurring` also carry `history`: how the last 4 resolved events
-   in their Gamma series went (Starship flights 11–14, past RBNZ decisions, last year's "before 2026" question), as the
-   reviewer's base rate.
-2. The routine gives each batch to a research subagent (Opus 5.5 at high effort, 10 at a time). It reads the rules, searches the
-   news (since the last review, if there is one) and writes `hunt/work/reviews/bNNN.json`:
+The searches go where they can change the book. Until 5 Dec 2026 every batch got the same quick pass (15 events, about
+9 searches, 90 seconds), so the markets that mattered got a third of a search each, and the FLAG lines it produced
+(about 200 a day) were checked by the main agent with almost no searching: about 50 a day, 5 or so added. Now:
+
+1. `scan` splits the candidates into `hunt/work/batches/bNNN.json` and lists them in `hunt/work/batches/index.json`,
+   **focus** batches first, then **light** ones, each nearest end first. An event is in focus when one of its markets
+   is in the book or held, has no review yet, is decided within 14 days (its review's `settles` date, else its end),
+   or its mid moved 5¢ since its last review or in the last day on a market that traded (`review_focus`, `FOCUS_*`);
+   its row says why (`"focus": ["held", "moved +9¢ in a day", "ends in 5d"]`). Focus batches are small (6 events or
+   16 markets), light ones large (20 events or 40 markets): on 5 Dec, 375 events (1,250 markets) in 87 focus batches
+   and 1,000 events (2,060 markets) in 58 light ones. Each market carries its rules, prices, its last review and, if it
+   is in the book, the book's side and fair value. Events tagged `recurring` also carry `history`: how the last 4
+   resolved events in their Gamma series went (Starship flights 11–14, past RBNZ decisions, last year's "before 2026"
+   question), as the reviewer's base rate.
+2. The routine gives each batch to a research subagent (Opus 5.5 at high effort, 10 at a time). It researches focus
+   events properly (2–4 searches each, the primary source for anything decided within a month) and gives light events
+   a search for news since their last review, and writes `hunt/work/reviews/bNNN.json`:
    `[{"market": "<id>", "fair": <probability of YES>, "why": "<dated reason>", "settles": "<YYYY-MM-DD>"}, ...]`.
    `settles` is optional: the day the market will most likely be decided when that is well before its end date (a
    Starship flight's booster market ends 1 Jul 2027 but is decided at launch).
-3. `ingest` reads them into the book's `reviews` (kept 30 days, so the next day's review can look only at what's new)
-   and prints `MISSING` batches to rerun, `FLAG` lines for markets outside the book where either side clears the main
-   list's bars at today's prices (30% a year and +3% to resolution, and at least 5¢ off the mid), and `BOOK DIFF` where a review disagrees with a
-   pick's fair value by 5¢ or more. A FLAG with a `settles` date is annualized to that date and its `add` command
-   carries `--end <date>`, so the pick is ranked the same way. The routine checks each FLAG itself before it `add`s it
-   (`add <event> <market id>`).
+3. `ingest` reads them into the book's `reviews` (kept 30 days, with the scan's mid, so the next scan sees what moved
+   since) and prints `MISSING` batches to rerun, `FLAG` lines for markets outside the book where either side clears
+   the main list's bars at today's prices (30% a year and +3% to resolution, and at least 5¢ off the mid), and
+   `BOOK DIFF` where a review disagrees with a pick's fair value by 5¢ or more. A FLAG with a `settles` date is
+   annualized to that date and its `add` command carries `--end <date>`, so the pick is ranked the same way.
+4. `ingest` also writes the **deep checks**, `hunt/work/checks/cNNN.json` (index `hunt/work/checks/index.json`): the
+   events behind the BOOK DIFF lines, then behind the FLAG lines by their best yearly rate, at most 60 events
+   (`CHECK_MAX`), 3 to a file, each with all its markets and today's review, the ones to check marked `"check": "book"`
+   or `"flag"`. A FLAG market checked in the last 7 days whose mid hasn't moved 5¢ since stands on that check and isn't
+   checked again, so the FLAGs past the cap get their turn on the next days. Each FLAG line says which: `check c004`,
+   `checked 2026-12-04, stands` or `not checked (over the cap)`.
+5. The routine gives each check to a research subagent that looks again, carefully: the rules word by word, the
+   primary source, the latest dated news, and the claim the quick pass made. It writes `hunt/work/checked/cNNN.json`
+   (the review's shape plus `"sources": ["<url>", ...]`).
+6. `verify` reads them into `st['checks']` (kept 7 days) and the day's reviews (`"checked": <day>`, so tomorrow's
+   review starts from the checked value) and prints `ADD` for FLAG markets whose checked fair value still clears the
+   bars at the scan's prices (with the `add` arguments), `NO EDGE` for those that don't, `BOOK SET` or `BOOK KEEP` for
+   BOOK DIFF picks and `UNCHECKED` for checks to rerun. Standing checks from earlier days are judged again at today's
+   prices. The routine looks at each ADD's live prices with `peek` before it `add`s it.
 
-The hunt section's stamp shows how many candidate markets were researched that day.
+Expected load (5 Dec 2026 prices): about 145 review batches and 20 checks, about 1,100 searches in focus batches,
+500 in light ones and 300 in checks, about 1,900 a run, against 1,100 before; Claude Code's cap is 4,000 (below).
+
+The hunt section's stamp shows how many candidate markets were researched that day, and how many were checked in depth.
 
 ### Kalshi (`hunt/kalshi.py`)
 
@@ -380,10 +408,13 @@ origin) on opening and on Refresh, so the fair values are the morning's and the 
 it as "Polymarket view ↗" until 4 Dec 2026, when Mads had the tab removed: the brief's own Positions table is drawn
 the same way since 3 Dec (below), so this page is the stand-alone copy, still built at /positions/.
 
-Claude Code caps WebSearch at 200 calls by default, shared by the main agent and every subagent, which the review
-outgrew (on 9 Nov 2026 the subagents ran out partway and later batches kept the previous day's values).
-`.claude/settings.json` raises the cap to 4,000 with `CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION`. The run log shows each
-subagent's searches, so check there whether the cap still binds.
+Claude Code caps WebSearch at 200 calls by default, shared by the main agent and every subagent. A cloud routine runs
+non-interactively, where the cap counts per turn (from a message until Claude finishes answering) and doesn't refill
+(`CLAUDE_CODE_WEB_SEARCH_REFILLS_PER_HOUR` defaults to 0 there); the routine's whole run is one turn. The review
+outgrew it (on 9 Nov 2026 the subagents ran out partway and later batches kept the previous day's values).
+`.claude/settings.json` raises the cap to 4,000 with `CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION`; runs since use about
+1,100 (focus batches and deep checks about 1,900). The run log shows each subagent's searches, so check there whether
+the cap still binds.
 
 State lives in the deployment, not in git: `build` writes `site/hunt/state.json` (picks, fair values, notes, seen
 event ids, the full review's last fair value per market) and `site/hunt/wallets.json` (leaderboard PnL cache), `deploy.py` publishes them, and the next `pull`

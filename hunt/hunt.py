@@ -14,7 +14,8 @@ from the live site, so the cloud routine needs no git push. The repo copy hunt/s
     python3 hunt/hunt.py drop <id> --reason R
     python3 hunt/hunt.py add <event id|slug|url> "<words from the question>|<market id>" --side NO --fair F --why W [--name N] [--tag T]
     python3 hunt/hunt.py note "<one line on what changed>"
-    python3 hunt/hunt.py ingest               # full review: read the subagents' fair values, print MISSING/FLAG/BOOK DIFF
+    python3 hunt/hunt.py ingest               # full review: read the subagents' fair values, print MISSING/FLAG/BOOK DIFF, write the deep checks
+    python3 hunt/hunt.py verify               # deep checks: read their fair values, print ADD/NO EDGE/BOOK SET/BOOK KEEP/UNCHECKED
     python3 hunt/hunt.py smart                # smart-money share from top holders and leaderboard PnL
     python3 hunt/hunt.py kpeek <K:ticker> [--pid <id>]  # a Kalshi market: rules, live prices, its Polymarket twin (or related market), its review
     python3 hunt/hunt.py kset <K:ticker> --fair F --twin same|wider|narrower|either|exclusive|different --why W   # confirm a Kalshi review
@@ -37,12 +38,17 @@ shows "hold vs sell": fair / sell price - 1 plus the reward, i.e. what holding t
 now. The sell price is the average over the bids from the best one down to SELL_DEPTH below it, for as many of the
 held shares as they take (sell_fill); shares beyond them can't be sold near the price and are left out. Held positions are never auto-dropped; they leave the book when sold, unless they are also hunt picks.
 
-Full review: every candidate market (about 2,000 in 1,000 events) is researched every day, not only new ones. `scan`
-splits them into hunt/work/batches/bNNN.json, nearest end first, with the series history of recurring events; the
-routine gives each batch to a research subagent, which writes its probability of YES per market (and, where the market
-is decided well before its end date, the expected day) to hunt/work/reviews/bNNN.json; `ingest` reads those into the
-book's `reviews` (kept for the next day, so the next review can look only at news since) and lists the markets where
-either side clears the main list's bars at today's prices. The routine verifies those itself before it `add`s them.
+Full review: every candidate market (about 3,300 in 1,400 events) is researched every day, not only new ones. `scan`
+splits them into hunt/work/batches/bNNN.json, with the series history of recurring events: small focus batches first
+(events where research can change the book today: in the book, new, moved, or decided within two weeks; review_focus),
+then large light ones, each nearest end first. The routine gives each batch to a research subagent, which writes its
+probability of YES per market (and, where the market is decided well before its end date, the expected day) to
+hunt/work/reviews/bNNN.json; `ingest` reads those into the book's `reviews` (kept for the next day, with the mid, so the
+next review can look only at news and moves since), lists the markets where either side clears the main list's bars
+at today's prices (FLAG) and the picks a review disagrees with (BOOK DIFF), and writes their events to
+hunt/work/checks/cNNN.json for deep checks: research subagents that look again, carefully, and write
+hunt/work/checked/cNNN.json. `verify` reads those and prints the FLAG markets that still clear the bars (ADD) and the
+picks to reprice (BOOK SET). The routine looks at each ADD's live prices before it `add`s it.
 
 Each pick keeps its history (p['hist'], see log_fair): when it entered the book, at what ask and fair value, and every
 change of fair value since. When a pick resolves, `build` fetches its trail (the wallet's trades and redemptions, and
@@ -89,6 +95,8 @@ WALLETS = os.path.join(WORK, 'wallets.json')
 CANDIDATES = os.path.join(WORK, 'candidates.txt')
 BATCHES = os.path.join(WORK, 'batches')  # full review: scan writes one file per research subagent here ...
 REVIEWS = os.path.join(WORK, 'reviews')  # ... each subagent writes its fair values here, and ingest reads them
+CHECKS = os.path.join(WORK, 'checks')    # deep check: ingest writes the FLAG and BOOK DIFF events here ...
+CHECKED = os.path.join(WORK, 'checked')  # ... a deep-check subagent writes its fair values here, and verify reads them
 SEED = os.path.join(HERE, 'seed.json')
 SEED_WALLETS = os.path.join(HERE, 'seed-wallets.json')
 UPDATES = os.path.join(HERE, 'updates.json')  # fair values revised outside the routine (deep dives), applied once by pull; an entry with "add" queues a new pick
@@ -112,8 +120,16 @@ MIN_ANN = 0.10          # appendix; below this a year a pick is dropped at build
 MIN_EDGE = 0.03         # also dropped below this to resolution: inside a fair value's own error
 SELL_DEPTH = 0.05       # selling a position walks the bids down to this far below the best one (refresh.py has the same)
 ANN_MIN_DAYS = 14       # annualize over at least this many days: the money doesn't go into the next bet the next day
-BATCH_EVENTS = 15       # full review: events per research subagent ...
-BATCH_MARKETS = 30      # ... and at most this many markets (a long ladder gets a batch of its own)
+BATCH_EVENTS = 20       # full review: events per research subagent in a light batch ...
+BATCH_MARKETS = 40      # ... and at most this many markets (a long ladder gets a batch of its own)
+FOCUS_EVENTS = 6        # ... and in a focus batch: events where today's research can change the book (review_focus)
+FOCUS_MARKETS = 16
+GLUE_MARKETS = 15       # up to this many Kalshi markets share their twins' batch (kalshi_order)
+FOCUS_SOON = 14         # focus: decided (its review's settles date, else its end) within this many days
+FOCUS_MOVE = 0.05       # focus: the mid moved this much since the last review, or in a day
+CHECK_EVENTS = 3        # deep check: events per research subagent ...
+CHECK_MAX = 60          # ... and at most this many events a day: BOOK DIFF events, then FLAG events by yearly rate
+CHECK_KEEP_DAYS = 7     # a deep check stands this long, unless the mid moves REVIEW_MOVE from where it was checked
 REVIEW_KEEP_DAYS = 30   # forget a market's review once it is this old (the market stopped being a candidate)
 REVIEW_GAP = 0.05       # a review must differ from the mid (FLAG) or from a pick's fair value (BOOK DIFF) by this much
 REVIEW_MOVE = 0.05      # ask moved this much since the last run -> news check
@@ -519,6 +535,7 @@ def slim_event(e):
                               liq=float(m.get('liquidityNum') or m.get('liquidity') or 0),
                               hold=bool(m.get('holdingRewardsEnabled')),
                               fee=(m.get('feeSchedule') or {}).get('rate') if m.get('feesEnabled') else None,
+                              d1=m.get('oneDayPriceChange'), v1=float(m.get('volume24hr') or 0),
                               live=bool(m.get('active')) and not m.get('closed') and m.get('acceptingOrders', True))
                          for m in e.get('markets') or []])
 
@@ -644,15 +661,43 @@ def sync_positions(st):
                   f"{', removed from the book' if p.get('origin') == 'position' else ', stays in the hunt'}")
 
 
-def write_batches(st, events, cands, order, seen, glue=()):
-    """Split today's candidates into files for the full review's research subagents, nearest end first.
+def review_focus(m, r, p):
+    """Why today's research on a candidate market can change the book, as {kind: (urgency, text)}; empty when a light
+    check for news will do. In the book or held (a BOOK DIFF moves money), no review yet, decided within FOCUS_SOON days
+    (a few cents is the whole edge there), or its mid moved FOCUS_MOVE since the last review, or in the last day on a
+    market that traded (something happened). A lower urgency wins when an event's markets give the same kind."""
+    why, mid = {}, (float(m['bid']) + float(m['ask'])) / 2
+    if p:
+        why['book'] = (0, 'held') if p.get('held') else (1, 'in the book')
+    if not r:
+        why['new'] = (0, 'no review yet')
+    elif r.get('mid') is not None and abs(mid - r['mid']) >= FOCUS_MOVE:
+        why['moved'] = (-abs(mid - r['mid']), f"moved {(mid - r['mid']) * 100:+.0f}¢ since the {r['day']} review")
+    d1 = float(m.get('d1') or 0)
+    if abs(d1) >= FOCUS_MOVE and m.get('v1', 0) >= 100 and -abs(d1) < why.get('moved', (0,))[0]:
+        why['moved'] = (-abs(d1), f'moved {d1 * 100:+.0f}¢ in a day')
+    end = (r or {}).get('settles') or m['end']
+    days = (datetime.date.fromisoformat(end) - TODAY).days
+    if days < 0:
+        why['soon'] = (days, f'was expected to settle {end}')
+    elif days <= FOCUS_SOON:
+        why['soon'] = (days, f"{'settles' if end != m['end'] else 'ends'} in {days}d")
+    return why
 
-    Each market carries its last review and, if it is in the book, the book's side and fair value, so the subagent can
-    look only for news since then. A rerun the same day rewrites the batches but keeps today's results (ingest
-    matches them by market id); results from an earlier day are cleared. Kalshi events (ids "K:...", venue "kalshi")
-    come right after the Polymarket event of their twin; those in `glue` never start a batch, so a twin's two venues
-    are reviewed by the same subagent. A Kalshi market's related Polymarket markets (kalshi.related()) are listed in
-    its row ("related"), with their rules when they sit in another batch, for the reviewer to relate.
+
+def write_batches(st, events, cands, order, seen, glue=()):
+    """Split today's candidates into files for the full review's research subagents: focus batches first, then light.
+
+    An event is in focus when any of its markets is (review_focus): research there can change the book today, so its
+    batch is small (FOCUS_EVENTS, FOCUS_MARKETS) and its row says why ("focus"). The rest go in larger light batches
+    (BATCH_EVENTS, BATCH_MARKETS), where a search for news since the last review will do. Each tier runs nearest end
+    first. Each market carries its last review and, if it is in the book, the book's side and fair value, so the
+    subagent can look only for news since then. A rerun the same day rewrites the batches but keeps today's results
+    (ingest matches them by market id); results from an earlier day are cleared. Kalshi events (ids "K:...", venue
+    "kalshi") come right after the Polymarket event of their twin; those in `glue` never start a batch and share their
+    twin's tier, so a twin's two venues are reviewed by the same subagent. A Kalshi market's related Polymarket markets
+    (kalshi.related()) are listed in its row ("related"), with their rules when they sit in another batch, for the
+    reviewer to relate.
     """
     idx_path = os.path.join(BATCHES, 'index.json')
     if os.path.exists(idx_path) and read(idx_path).get('day') != str(TODAY):
@@ -662,19 +707,36 @@ def write_batches(st, events, cands, order, seen, glue=()):
     os.makedirs(REVIEWS, exist_ok=True)
     book = {p['id']: p for p in st['picks']}
     reviews = st.get('reviews') or {}
-    groups, cur, n = [], [], 0
+    focus = {}
     for i in order:
-        k = len(cands[i])
-        if cur and i not in glue and (len(cur) >= BATCH_EVENTS or n + k > BATCH_MARKETS):
-            groups.append(cur)
-            cur, n = [], 0
-        cur.append(i)
-        n += k
-    if cur:
-        groups.append(cur)
+        why = {}
+        for m in cands[i]:
+            for k, v in review_focus(m, reviews.get(m['id']), book.get(m['id'])).items():
+                why[k] = min(why.get(k, v), v)
+        focus[i] = [why[k][1] for k in ('book', 'new', 'moved', 'soon') if k in why]
+    units = []  # an event and the Kalshi events glued to it
+    for i in order:
+        if units and i in glue:
+            units[-1].append(i)
+        else:
+            units.append([i])
+    tiers = (('focus', [i for u in units if any(focus[j] for j in u) for i in u], FOCUS_EVENTS, FOCUS_MARKETS),
+             ('light', [i for u in units if not any(focus[j] for j in u) for i in u], BATCH_EVENTS, BATCH_MARKETS))
+    groups = []
+    for tier, ids, most_events, most_markets in tiers:
+        cur, n = [], 0
+        for i in ids:
+            k = len(cands[i])
+            if cur and i not in glue and (len(cur) >= most_events or n + k > most_markets):
+                groups.append((tier, cur))
+                cur, n = [], 0
+            cur.append(i)
+            n += k
+        if cur:
+            groups.append((tier, cur))
     out = []
     where = {m['id']: i for i in order for m in cands[i]}  # market id -> its event, to find a twin in another batch
-    for g, ids in enumerate(groups, 1):
+    for g, (tier, ids) in enumerate(groups, 1):
         rows, here = [], {m['id'] for i in ids for m in cands[i]}
         for i in ids:
             e = events[i]
@@ -686,7 +748,8 @@ def write_batches(st, events, cands, order, seen, glue=()):
                            liquidity=round(m['liq']) if m.get('liq') is not None else None, apr=m['hold'],
                            last_review=dict(fair_yes=r['fair'], why=r['why'], day=r['day'],
                                             **({'settles': r['settles']} if r.get('settles') else {}),
-                                            **({'twin': r['twin']} if r.get('twin') else {})) if r else None,
+                                            **({'twin': r['twin']} if r.get('twin') else {}),
+                                            **({'checked': r['checked']} if r.get('checked') else {})) if r else None,
                            book=dict(side=p['side'], fair=p.get('fair'), why=p.get('why')) if p else None)
                 if m.get('venue') == 'kalshi':  # its own rules; and the Polymarket market it may match, in this file
                     row.update(no_ask=m['no_ask'], open_interest=m['oi'], fee_multiplier=m['mult'], rules=m['rules'])
@@ -711,12 +774,13 @@ def write_batches(st, events, cands, order, seen, glue=()):
                         row['related'] = rel
                 ms.append(row)
             rows.append(dict(event=i, title=e['title'], url=e.get('url') or f"https://polymarket.com/event/{e['slug']}",
-                             new=i not in seen, rules=e.get('rules', ''), markets=ms,
+                             new=i not in seen, **({'focus': focus[i]} if focus[i] else {}),
+                             rules=e.get('rules', ''), markets=ms,
                              **({'venue': 'kalshi'} if e.get('venue') == 'kalshi' else {}),
                              **({'history': e['history']} if e.get('history') else {})))
         name = f'b{g:03d}'
         write(os.path.join(BATCHES, name + '.json'), rows)
-        out.append(dict(id=name, file=os.path.relpath(os.path.join(BATCHES, name + '.json'), ROOT),
+        out.append(dict(id=name, tier=tier, file=os.path.relpath(os.path.join(BATCHES, name + '.json'), ROOT),
                         result=os.path.relpath(os.path.join(REVIEWS, name + '.json'), ROOT),
                         events=len(rows), markets=sum(len(r['markets']) for r in rows),
                         first_end=min(m['end'] for r in rows for m in r['markets'])))
@@ -795,7 +859,7 @@ def kalshi_scan(st, events, cands):
 
 def kalshi_order(order, cands, kcands, after):
     """The review order with the Kalshi events in it: each right after the Polymarket event of its twins (glued to it,
-    up to BATCH_MARKETS // 2 Kalshi markets, so they share its batch), the rest by days to their first end."""
+    up to GLUE_MARKETS Kalshi markets, so they share its batch), the rest by days to their first end."""
     first = lambda i, c: min(m['days'] for m in c[i])
     by_after, loose = {}, []
     for kid in sorted(kcands, key=lambda k: (first(k, kcands), k)):
@@ -813,7 +877,7 @@ def kalshi_order(order, cands, kcands, after):
         for kid in by_after.get(i, []):
             full.append(kid)
             n += len(kcands[kid])
-            if n <= BATCH_MARKETS // 2:
+            if n <= GLUE_MARKETS:
                 glue.add(kid)
     return full + loose[j:], glue
 
@@ -916,8 +980,11 @@ def cmd_scan(a):
             print(f"REVIEW {p['id']} [{'; '.join(why)}] {p['name']} | {p['side']} ask {prev}{ask} fair {p['fair']:.2f} return {ret}"
                   f"{' | HELD' if p.get('held') else ''}")
     print(f'CANDIDATES {len(order)} events ({len(new)} new) -> {os.path.relpath(CANDIDATES, ROOT)}')
+    fb = [b for b in batches if b['tier'] == 'focus']
     print(f"BATCHES {len(batches)} for the full review ({sum(b['events'] for b in batches)} events, "
-          f"{sum(b['markets'] for b in batches)} markets) -> {os.path.relpath(BATCHES, ROOT)}/index.json")
+          f"{sum(b['markets'] for b in batches)} markets): {len(fb)} focus batches first ({sum(b['events'] for b in fb)} "
+          f"events, {sum(b['markets'] for b in fb)} markets), then {len(batches) - len(fb)} light "
+          f"-> {os.path.relpath(BATCHES, ROOT)}/index.json")
 
 
 # ---------------------------------------------------------------- edit the book
@@ -1047,6 +1114,196 @@ def settle_date(s, end):
     return d if d and str(TODAY) <= d < end else None
 
 
+def flag_sides(fair_yes, m, settles=None):
+    """The sides of a review row (`m`: yes_bid, yes_ask, end, apr) that clear the main list's bars at a fair value of
+    YES, as (econ, side, ask, fair of that side): at least REVIEW_GAP off the mid (closer is the reviewer's noise), then
+    MAIN_ANN a year and MIN_EDGE to resolution, annualized to `settles` when the market is decided before its end."""
+    if abs(fair_yes - (m['yes_bid'] + m['yes_ask']) / 2) < REVIEW_GAP:
+        return []
+    out = []
+    for side, fair, ask in (('YES', fair_yes, m['yes_ask']), ('NO', 1 - fair_yes, 1 - m['yes_bid'])):
+        if not 0 < ask < 1:
+            continue
+        x = econ(dict(ask=ask, fair=fair, end=settles or m['end'], hold=m['apr']))
+        if x['ann'] >= MAIN_ANN and x['tot'] >= MIN_EDGE:
+            out.append((x, side, ask, fair))
+    return out
+
+
+def write_checks(st, wanted, flags, diffs):
+    """Write today's deep checks: the events behind the BOOK DIFF lines, then behind the FLAG lines by their best yearly
+    rate, at most CHECK_MAX events, CHECK_EVENTS to a file (hunt/work/checks/cNNN.json, listed in index.json). A
+    research subagent then looks again, carefully, at what the full review's quick pass claimed. Each event carries all
+    its candidate markets with today's review, the ones to check marked "check": "book" or "flag".
+
+    A FLAG market checked within CHECK_KEEP_DAYS whose mid hasn't moved REVIEW_MOVE since isn't checked again: it is
+    listed in the index as `standing`, with the scan's prices, and verify judges it on that check. A rerun the same day
+    rewrites the files but keeps today's results. Returns (checks, standing, events over the cap)."""
+    idx_path = os.path.join(CHECKS, 'index.json')
+    if os.path.exists(idx_path) and read(idx_path).get('day') != str(TODAY):
+        shutil.rmtree(CHECKED, ignore_errors=True)
+    shutil.rmtree(CHECKS, ignore_errors=True)
+    os.makedirs(CHECKS)
+    os.makedirs(CHECKED, exist_ok=True)
+    held = st.get('checks') or {}
+    reviews = st.get('reviews') or {}
+    kind, todo, standing = {}, [], []
+    for p, _, _ in diffs:
+        _, e, _ = wanted[str(p['id'])]
+        kind[str(p['id'])] = 'book'
+        todo += [e['event']] if e['event'] not in todo else []
+    for _, _, _, _, e, m, _ in flags:
+        mid = str(m['id'])
+        if mid in kind:  # both sides of a market can flag
+            continue
+        c = held.get(mid)
+        if c and c['day'] < str(TODAY) and abs((m['yes_bid'] + m['yes_ask']) / 2 - c['mid']) < REVIEW_MOVE:
+            kind[mid] = 'standing'
+            standing.append(dict(market=mid, event=e['event'], day=c['day'], question=m['question'],
+                                 yes_bid=m['yes_bid'], yes_ask=m['yes_ask'], end=m['end'], apr=m['apr']))
+            continue
+        kind[mid] = 'flag'
+        todo += [e['event']] if e['event'] not in todo else []
+    over = len(todo) - CHECK_MAX
+    todo = todo[:CHECK_MAX]
+    events = {}
+    for _, e, _ in wanted.values():
+        events.setdefault(e['event'], e)
+    out = []
+    for g in range(0, len(todo), CHECK_EVENTS):
+        rows = []
+        for i in todo[g:g + CHECK_EVENTS]:
+            e, ms = events[i], []
+            for m in e['markets']:
+                r = reviews.get(str(m['id'])) or {}
+                row = {k: v for k, v in m.items() if k != 'last_review'}
+                if r.get('day') == str(TODAY):
+                    row['review'] = dict(fair_yes=r['fair'], why=r['why'], **({'settles': r['settles']} if r.get('settles') else {}))
+                if kind.get(str(m['id'])) in ('book', 'flag'):
+                    row['check'] = kind[str(m['id'])]
+                ms.append(row)
+            rows.append(dict({k: v for k, v in e.items() if k not in ('markets', 'new', 'focus')}, markets=ms))
+        name = f'c{g // CHECK_EVENTS + 1:03d}'
+        write(os.path.join(CHECKS, name + '.json'), rows)
+        marked = [m['check'] for r in rows for m in r['markets'] if m.get('check')]
+        out.append(dict(id=name, file=os.path.relpath(os.path.join(CHECKS, name + '.json'), ROOT),
+                        result=os.path.relpath(os.path.join(CHECKED, name + '.json'), ROOT), events=len(rows),
+                        markets=len(marked), book=marked.count('book'), flag=marked.count('flag')))
+    write(idx_path, dict(day=str(TODAY), checks=out, standing=standing, over=max(over, 0)))
+    return out, standing, max(over, 0)
+
+
+def cmd_verify(a):
+    """Read the deep checks (hunt/work/checked/*.json) into the book and print what to act on.
+
+    Each result file is a JSON list of {"market": <id>, "fair": <probability of YES>, "why": "<dated reasons>",
+    "sources": ["<url>", ...]}, plus "settles" as in ingest. A checked fair value replaces the day's review (so
+    tomorrow's review starts from it) and is kept in st['checks'] for CHECK_KEEP_DAYS. Prints ADD for FLAG markets
+    whose checked fair value still clears the main list's bars at the scan's prices, NO EDGE for those that don't,
+    BOOK SET or BOOK KEEP for BOOK DIFF picks, and UNCHECKED for marked markets without a result (rerun that check).
+    FLAG markets that stand on an earlier check (ingest's index, `standing`) are judged on it at today's prices."""
+    st = load()
+    idx_path = os.path.join(CHECKS, 'index.json')
+    if not os.path.exists(idx_path) or read(idx_path).get('day') != str(TODAY):
+        sys.exit('no deep checks from today: run `python3 hunt/hunt.py ingest` first')
+    idx = read(idx_path)
+    wanted = {}  # market id -> (check id, event row, market row)
+    for c in idx['checks']:
+        for e in read(os.path.join(ROOT, c['file'])):
+            for m in e['markets']:
+                if m.get('check'):
+                    wanted[str(m['id'])] = (c['id'], e, m)
+    checks, reviews = st.setdefault('checks', {}), st.setdefault('reviews', {})
+    got, bad = 0, []
+    for f in sorted(glob.glob(os.path.join(CHECKED, '*.json'))):
+        try:
+            rows = read(f)
+        except Exception as ex:
+            bad.append(f'{os.path.basename(f)}: not JSON ({ex})')
+            continue
+        for r in rows if isinstance(rows, list) else [rows]:
+            try:
+                mid, fair, why = str(r['market']), float(r['fair']), str(r['why']).strip()
+            except Exception:
+                bad.append(f'{os.path.basename(f)}: {str(r)[:120]}')
+                continue
+            if mid not in wanted or not 0 <= fair <= 1 or not why:
+                bad.append(f'{os.path.basename(f)}: {str(r)[:120]}')
+                continue
+            _, e, m = wanted[mid]
+            fair = round(min(max(fair, 0.001), 0.999), 4)
+            src = [str(u)[:300] for u in r.get('sources') or [] if isinstance(u, str)][:6]
+            settles = settle_date(r.get('settles') or (m.get('review') or {}).get('settles'), m['end'])  # else the review's
+            checks[mid] = dict(day=str(TODAY), fair=fair, why=why, mid=round((m['yes_bid'] + m['yes_ask']) / 2, 4),
+                               event=e['event'], kind=m['check'], sources=src, **({'settles': settles} if settles else {}))
+            if (reviews.get(mid) or {}).get('day') == str(TODAY):
+                rv = reviews[mid]
+                rv.update(fair=fair, why=why, checked=str(TODAY))
+                rv.pop('settles', None)
+                if settles:
+                    rv['settles'] = settles
+            got += 1
+    cutoff = str(TODAY - datetime.timedelta(days=CHECK_KEEP_DAYS))
+    for mid in [k for k, c in checks.items() if c['day'] < cutoff]:
+        del checks[mid]
+
+    book = {str(p['id']): p for p in st['picks']}
+    adds, noedge, sets, keeps, missing = [], [], [], [], []
+    for mid, (cid, e, m) in wanted.items():
+        c = checks.get(mid)
+        if not c or c['day'] != str(TODAY):
+            missing.append((cid, m))
+        elif m['check'] == 'book':
+            p = book.get(mid)
+            if p and p.get('fair') is not None:
+                ours = c['fair'] if p['side'] == 'YES' else 1 - c['fair']
+                (sets if abs(ours - p['fair']) >= REVIEW_GAP else keeps).append((p, ours, c))
+        else:
+            sides = flag_sides(c['fair'], m, c.get('settles'))
+            if sides:
+                adds += [(x, side, ask, fair, e['event'], m, c, 'today') for x, side, ask, fair in sides]
+            else:
+                noedge.append((m, c, (m.get('review') or {}).get('fair_yes')))
+    for s in idx.get('standing') or []:
+        c = checks.get(s['market'])
+        if not c:
+            continue
+        m = dict(s, id=s['market'])
+        sides = flag_sides(c['fair'], m, c.get('settles'))
+        if sides:
+            adds += [(x, side, ask, fair, s['event'], m, c, f"checked {c['day']}") for x, side, ask, fair in sides]
+    adds.sort(key=lambda a: -a[0]['ann'])
+    rv = st.setdefault('review', {})
+    if rv.get('day') == str(TODAY):
+        rv.update(checked=sum(1 for mid in wanted if (checks.get(mid) or {}).get('day') == str(TODAY)), adds=len(adds))
+    write(STATE, st)
+
+    print(f"verify: {got} results read; checked today: {len(wanted) - len(missing)} of {len(wanted)} markets "
+          f"({sum(1 for v in wanted.values() if v[2]['check'] == 'book')} BOOK DIFF); {len(idx.get('standing') or [])} "
+          f"standing; {len(adds)} ADD, {len(noedge)} NO EDGE, {len(sets)} BOOK SET, {len(keeps)} BOOK KEEP, "
+          f"{len(bad)} rejected")
+    for cid in sorted({cid for cid, _ in missing}):
+        ms = [m for c, m in missing if c == cid]
+        print(f"UNCHECKED {cid}: {len(ms)} markets without a check today (rerun this check): "
+              + '; '.join(f"{m['id']} {m['question'][:60]}" for m in ms[:5]))
+    for line in bad[:20]:
+        print(f'REJECTED {line}')
+    for x, side, ask, fair, ev, m, c, when in adds:
+        s = c.get('settles')
+        print(f"ADD {x['ann'] * 100:+,.0f}%/yr {x['tot'] * 100:+.0f}% {side} ask ~{ask:.3g} fair {fair:.3f} ends {m['end']}"
+              f"{f' settles ~{s}' if s else ''}{' APR' if m['apr'] else ''} ({when}) | add {ev} {m['id']} --side {side} "
+              f"--fair {fair:.3f}{f' --end {s}' if s else ''} | {m['question']} | {c['why']}"
+              f"{' | ' + ' '.join(c['sources'][:3]) if c.get('sources') else ''}")
+    for m, c, was in noedge:
+        print(f"NO EDGE {m['id']} {m['question'][:80]}: checked {c['fair']:.3f}"
+              f"{f', review {was:.3f}' if was is not None else ''}, mid {(m['yes_bid'] + m['yes_ask']) / 2:.3f} | {c['why']}")
+    for p, ours, c in sets:
+        print(f"BOOK SET {p['id']} {p['name']}: book {p['side']} fair {p['fair']:.3f}, checked {ours:.3f} | set {p['id']} "
+              f"--fair {ours:.3f} | {c['why']}")
+    for p, ours, c in keeps:
+        print(f"BOOK KEEP {p['id']} {p['name']}: book {p['side']} fair {p['fair']:.3f}, checked {ours:.3f} | {c['why']}")
+
+
 def cmd_ingest(a):
     """Read the research subagents' fair values (hunt/work/reviews/*.json) into the book and print what to act on.
 
@@ -1084,8 +1341,9 @@ def cmd_ingest(a):
             if mid not in wanted or not 0 <= fair <= 1 or not why:
                 bad.append(f'{os.path.basename(f)}: {str(r)[:120]}')
                 continue
+            q = wanted[mid][2]  # the scan's prices: the next scan measures moves since this review from its mid
             reviews[mid] = dict(fair=round(min(max(fair, 0.001), 0.999), 4), why=why, day=str(TODAY),
-                                event=wanted[mid][1]['event'])
+                                event=wanted[mid][1]['event'], mid=round((q['yes_bid'] + q['yes_ask']) / 2, 4))
             settles = settle_date(r.get('settles'), wanted[mid][2]['end'])
             if settles:
                 reviews[mid]['settles'] = settles
@@ -1117,15 +1375,12 @@ def cmd_ingest(a):
                 if abs(ours - p['fair']) >= REVIEW_GAP:
                     diffs.append((p, ours, r))
             continue
-        if abs(r['fair'] - (m['yes_bid'] + m['yes_ask']) / 2) < REVIEW_GAP:  # a few cents off the mid is the reviewer's noise
-            continue
-        for side, fair, ask in (('YES', r['fair'], m['yes_ask']), ('NO', 1 - r['fair'], 1 - m['yes_bid'])):
-            if not 0 < ask < 1:
-                continue
-            x = econ(dict(ask=ask, fair=fair, end=r.get('settles') or m['end'], hold=m['apr']))
-            if x['ann'] >= MAIN_ANN and x['tot'] >= MIN_EDGE:
-                flags.append((x, side, ask, fair, e, m, r))
+        flags += [(x, side, ask, fair, e, m, r) for x, side, ask, fair in flag_sides(r['fair'], m, r.get('settles'))]
     flags.sort(key=lambda f: -f[0]['ann'])
+    checks, standing, over = write_checks(st, wanted, flags, diffs)
+    where = {str(m['id']): c['id'] for c in checks for e in read(os.path.join(ROOT, c['file'])) for m in e['markets']
+             if m.get('check')}
+    stood = {x['market']: x['day'] for x in standing}
     kq = {mid: dict(yes_bid=m['yes_bid'], yes_ask=m['yes_ask'], no_ask=m.get('no_ask'))
           for mid, (_, _, m) in wanted.items() if mid.startswith('K:')}
     pq = {mid: dict(bid=m['yes_bid'], ask=m['yes_ask']) for mid, (_, _, m) in wanted.items() if not mid.startswith('K:')}
@@ -1134,7 +1389,8 @@ def cmd_ingest(a):
                         events=len({wanted[mid][1]['event'] for mid in today}),
                         of_events=len({e['event'] for _, e, _ in wanted.values()}), flags=len(flags), diffs=len(diffs),
                         kalshi=sum(1 for mid in today if mid.startswith('K:')), kalshi_of=len(kq),
-                        kflags=len(kl['picks']), pairs=len(kl['pairs']))
+                        kflags=len(kl['picks']), pairs=len(kl['pairs']),
+                        checks=len(where), standing=len(standing))
     write(STATE, st)
 
     rv = st['review']
@@ -1145,12 +1401,19 @@ def cmd_ingest(a):
     for line in bad[:20]:
         print(f'REJECTED {line}')
     for x, side, ask, fair, e, m, r in flags:
-        s = r.get('settles')
+        s, mid = r.get('settles'), str(m['id'])
+        chk = (f'check {where[mid]}' if mid in where else f'checked {stood[mid]}, stands' if mid in stood
+               else 'not checked (over the cap)')
         print(f"FLAG {x['ann'] * 100:+,.0f}%/yr {x['tot'] * 100:+.0f}% {side} ask ~{ask:.3g} fair {fair:.3f} ends {m['end']}"
-              f"{f' settles ~{s}' if s else ''}{' APR' if m['apr'] else ''} | add {e['event']} {m['id']}"
+              f"{f' settles ~{s}' if s else ''}{' APR' if m['apr'] else ''} | {chk} | add {e['event']} {m['id']}"
               f"{f' --end {s}' if s else ''} | {m['question']} | {r['why']}")
     for p, ours, r in diffs:
-        print(f"BOOK DIFF {p['id']} {p['name']}: book {p['side']} fair {p['fair']:.3f}, review {ours:.3f} | {r['why']}")
+        print(f"BOOK DIFF {p['id']} {p['name']}: book {p['side']} fair {p['fair']:.3f}, review {ours:.3f} | "
+              f"check {where.get(str(p['id']), '-')} | {r['why']}")
+    print(f"CHECKS {len(checks)} deep checks ({sum(c['events'] for c in checks)} events: {sum(c['book'] for c in checks)} "
+          f"BOOK DIFF and {sum(c['flag'] for c in checks)} FLAG markets) -> {os.path.relpath(CHECKS, ROOT)}/index.json; "
+          f"{len(standing)} FLAG markets stand on a check from the last {CHECK_KEEP_DAYS} days; {over} FLAG events over "
+          f"the cap of {CHECK_MAX}")
     print(f"kalshi: {rv['kalshi']} of {rv['kalshi_of']} Kalshi markets reviewed today; {len(kl['picks'])} KFLAG, "
           f"{len(kl['pairs'])} PAIR, {len(kl['cheaper'])} CHEAPER")
     for x in kl['picks']:
@@ -3383,7 +3646,8 @@ def render(st, main, extra, noask, held, kl=None, pheld=()):
                f'<span class="s">{jump("new", len(new), new_href)} / {jump("dropped", len(st["dropped"]), "#hunt-dropped")}</span>')
     swept = st.get('swept') or {}
     rv = st.get('review') or {}
-    reviewed = (f"<br>{rv['markets']:,} of {rv['of']:,} candidate markets researched today" if rv.get('day') == str(TODAY)
+    reviewed = (f"<br>{rv['markets']:,} of {rv['of']:,} candidate markets researched today"
+                f"{f', {rv['checked']:,} checked in depth' if rv.get('checked') else ''}" if rv.get('day') == str(TODAY)
                 else '')
     kal_swept = f", plus {kl['swept'].get('candidates', 0):,} Kalshi markets" if kl else ''
     return f'''<style>
@@ -5142,6 +5406,7 @@ def main():
     s.set_defaults(f=cmd_add)
     s = sub.add_parser('note'); s.add_argument('text'); s.set_defaults(f=cmd_note)
     sub.add_parser('ingest').set_defaults(f=cmd_ingest)
+    sub.add_parser('verify').set_defaults(f=cmd_verify)
     sub.add_parser('smart').set_defaults(f=cmd_smart)
     s = sub.add_parser('kpeek'); s.add_argument('ticker'); s.add_argument('--pid'); s.set_defaults(f=cmd_kpeek)
     s = sub.add_parser('kset'); s.add_argument('ticker'); s.add_argument('--fair', type=float); s.add_argument('--why')
