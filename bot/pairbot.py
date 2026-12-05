@@ -18,7 +18,7 @@ The rules, agreed with Mads on 5 Dec 2026:
   When several qualify at once, the best yearly rate goes first.
 - Every pair bought must make at least MIN_TOT to resolution after both fees and MIN_ANN a year (to the later end plus
   SETTLE_DAYS, over at least MIN_DAYS), at the price of the last pair bought, not the average.
-- Prices from both full order books, passing over levels of less than one share or contract. Kalshi's fee is
+- Prices from both full order books, passing over levels of fewer than five shares or contracts. Kalshi's fee is
   7% x p x (1 - p) a contract (rounded up per fill to 1/100 of a cent), Polymarket's the market's own rate x p x (1 - p).
   A Polymarket order needs the market's orderMinSize in shares and at least $1.
 - Only free cash, no top-ups: Polymarket's pUSD in the wallet and Kalshi's cash balance, less what open paper pairs
@@ -54,7 +54,7 @@ MIN_ANN = 0.30       # ... and at least this much a year
 MIN_DAYS = 14        # annualize over at least this many days, as the pairs page does
 SETTLE_DAYS = 3      # days added to the later end for settlement (UMA votes, Kalshi's next-morning close)
 NEAR_DAYS = 2        # no new pair whose earlier end is closer than this
-MIN_LOT = 1          # book levels of less than one share or contract are passed over
+MIN_LOT = 5          # book levels of fewer than five shares or contracts are passed over
 POLY_MIN_USD = 1.0   # Polymarket's smallest order in dollars; its share minimum is each market's orderMinSize
 FAIL_HALT = 3        # this many checks in a row without prices or cash halt the bot
 HEARTBEAT = 3600     # with nothing new, the log's "last check" line is saved at most this often (seconds)

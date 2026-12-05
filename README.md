@@ -389,7 +389,7 @@ pairs, halt). It commits only when something happens, plus about once an hour so
   markets); one buy per pair, at most one pair on any one Kalshi or Polymarket market, the best yearly rate first, and
   nothing in a market you already hold (no top-ups);
   every pair bought makes 2% to resolution after both fees and 30% a year at the last pair's price; full order books,
-  levels under one share or contract passed over; only free cash (Polymarket pUSD in the wallet, Kalshi cash, less open
+  levels under five shares or contracts passed over; only free cash (Polymarket pUSD in the wallet, Kalshi cash, less open
   paper pairs), no other cap; no new pair within 2 days of an end. New pairs need Mads's approval (`bot/approved.json`, by pair key);
   on paper, a pair without it is logged "awaiting approval".
 - **Halts** (no new pairs until `halt` is deleted from `state.json` on `bot-log`): 3 checks in a row without prices or

@@ -140,7 +140,7 @@ KALSHI_SHOW = 40        # the Kalshi part lists at most this many Kalshi picks
 CHEAPER_MIN = 0.01      # a book pick is "cheaper on Kalshi" from this much a share less, fees included
 PAIRS_KEEP_DAYS = 30    # the pairs page keeps a pair this long after a scan last matched it
 KALSHI_PROXY = '/kalshi-api/markets'  # the site forwards this to Kalshi's /markets (deploy.VERCEL_JSON) for the pairs page
-PAIR_MIN_LOT = 1        # the pairs page passes over book levels of less than one share or contract
+PAIR_MIN_LOT = 5        # the pairs page passes over book levels of fewer than five shares or contracts
 PAIR_DEPTH = 12         # ... and keeps this many ask levels a side of each leg's book, for its depth rows
 PAIR_CHECK_GAP = 0.03   # kcheck lists unchecked pairs costing at most this much over what would clear PAIR_MIN and PAIR_ANN
 PAIR_CHECK_MAX = 40     # ... and at most this many of them, closest first
@@ -4478,7 +4478,7 @@ comes true; two YES of which one always comes true pair YES with YES ($2 if both
 pair NO with NO ($2 if neither does). Each pays at least $1 whatever happens, as long as both rule texts resolve as
 read. A Kalshi market can be in several pairs, one for each Polymarket market. <b>Cost</b> is both best asks with
 their taker fees (Kalshi 7% × p × (1 − p) a contract, Polymarket the market's own rate), the cheaper way round where both work.
-<b>Size</b> is how many pairs those two asks hold, and what they cost. Book levels of less than one share or contract are passed over,
+<b>Size</b> is how many pairs those two asks hold, and what they cost. Book levels of fewer than five shares or contracts are passed over,
 so the best ask is the best one with at least that much behind it. <b>Per yr</b> counts to the later of the two ends. A green edge marks
 a pair that makes 1% and 10% a year; <b>Reviewer only</b> means the routine hasn't re-read the rules itself. Under a pair that
 costs under $1 come rows further down both books (<b>Depth</b> sets how many): each is the next batch of pairs the two books
@@ -4487,8 +4487,8 @@ return and yearly rate; under its Cost and Return, the average over every pair d
 every pair down to it, with what they cost.</p>
 <div class="box"><table id="pairs">
 <thead><tr><th class="n">#</th><th class="mkt">Pair</th>
-<th title="The Kalshi side to buy and its best ask of at least one contract; under it the cost with Kalshi's fee and the contracts at that ask">Kalshi leg</th>
-<th title="The Polymarket side the pair needs and its best ask of at least one share (a NO costs 1 − the YES bid); under it the cost with its fee and the shares at that ask">Polymarket leg</th>
+<th title="The Kalshi side to buy and its best ask of at least five contracts; under it the cost with Kalshi's fee and the contracts at that ask">Kalshi leg</th>
+<th title="The Polymarket side the pair needs and its best ask of at least five shares (a NO costs 1 − the YES bid); under it the cost with its fee and the shares at that ask">Polymarket leg</th>
 <th data-sort="cost" data-first="asc" title="Both legs with their fees: the pair pays at least $1">Cost</th>
 <th data-sort="tot" data-first="desc" title="1 ÷ cost − 1, held to the end">Return</th>
 <th data-sort="ann" data-first="desc" aria-sort="descending" title="Return ÷ years to the later end (at least 14 days)">Per yr ▾</th>
