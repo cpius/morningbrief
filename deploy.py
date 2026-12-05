@@ -11,7 +11,7 @@ through the sandbox proxy that injects it.
     python3 deploy.py --body-only  # print the request body, e.g. for `vercel api ... --input -` locally
 
 Every deploy also carries the site's vercel.json (VERCEL_JSON below), which forwards /kalshi-api/markets to Kalshi for
-the pairs page.
+the pairs page, and the pair bot's pages from bot/www/ (/bot/, /bot/runs/).
 
 The hourly deep dives (deep.py) are published by other runs and live only in the deployment, so every deploy first
 brings the live ones into site/deep/ and puts their links on the brief (`deep.sync()`). If the live copy can't be
@@ -26,6 +26,9 @@ TEAM = 'team_45ZNkd6F5HMXNUu6jGjrKr44'      # OxeanX
 PROJECT = 'prj_oldsDQ1BxZ7gn3AqRnwUXLCpxC05'  # nothing-ever-happens-book
 API = 'https://api.vercel.com'
 SITE = os.path.join(HERE, 'site')
+# The pair bot's pages (/bot/ and /bot/runs/) are static files in the repo that read the bot's log from GitHub in the
+# browser, so every deploy carries the repo's copy, whatever site/ holds.
+BOT_WWW = os.path.join(HERE, 'bot', 'www')
 # The site's vercel.json, sent with every deploy (it isn't a file under site/, and the live site doesn't serve it):
 # /kalshi-api/markets forwards to Kalshi's public /markets (and /markets/orderbooks, for markets whose best level holds
 # less than one contract), so the pairs page (/pairs/) can fetch Kalshi's quotes. Kalshi's
@@ -36,6 +39,18 @@ VERCEL_JSON = {'rewrites': [{'source': '/kalshi-api/markets',
                              'destination': 'https://api.elections.kalshi.com/trade-api/v2/markets/orderbooks'}]}
 
 
+def bot_pages():
+    """The pair bot's pages from bot/www/, served under /bot/, with the site's favicon filled in."""
+    from favicon import FAVICON
+    out = []
+    for d, _, names in os.walk(BOT_WWW):
+        for n in sorted(names):
+            p = os.path.join(d, n)
+            with open(p) as fh:
+                out.append({'file': 'bot/' + os.path.relpath(p, BOT_WWW), 'data': fh.read().replace('__ICON__', FAVICON)})
+    return out
+
+
 def body(preview=False):
     files = []
     for d, _, names in os.walk(SITE):
@@ -44,7 +59,8 @@ def body(preview=False):
                 continue
             with open(os.path.join(d, n)) as fh:
                 files.append({'file': os.path.relpath(os.path.join(d, n), SITE), 'data': fh.read()})
-    files = [f for f in files if f['file'] != 'vercel.json'] + [{'file': 'vercel.json', 'data': json.dumps(VERCEL_JSON, indent=1)}]
+    files = [f for f in files if f['file'] != 'vercel.json' and not f['file'].startswith('bot/')] + bot_pages() \
+        + [{'file': 'vercel.json', 'data': json.dumps(VERCEL_JSON, indent=1)}]
     b = {'name': 'nothing-ever-happens-book', 'project': PROJECT, 'files': files, 'projectSettings': {'framework': None}}
     if not preview:
         b['target'] = 'production'
