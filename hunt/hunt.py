@@ -2162,7 +2162,7 @@ def pair_book(st):
 
 def pair_rows(st, pheld, book):
     """The pairs page's Your pairs rows: one per pair in the P/L book (open or closed), its legs from pair_econ() while
-    held, else from st['paired']. The Cost, Value and P/L cells PAIRS_HTML's script fills from the book and redoes at
+    held, else from st['paired']. The Value (cost under it) and P/L cells PAIRS_HTML's script fills from the book and redoes at
     live prices on Refresh."""
     reg = st.get('paired') or {}
     kal, poly = reg.get('kalshi') or {}, reg.get('poly') or {}
@@ -2187,16 +2187,18 @@ def pair_rows(st, pheld, book):
             name = (f'<a href="{esc(e["kurl"])}">{esc(e["kname"])}</a> <span class="v">on Kalshi</span>' + ''.join(
                 f'<br><a href="{esc(p["url"])}">{esc(p["name"])}</a> <span class="v">on Polymarket</span>'
                 f'<div class="meta"><span class="tag">{esc(REL_TEXT.get(x["rel"], x["rel"]))}</span></div>' for p, x in legs))
-            kleg = f'<b>{e["kside"]} {e["kcount"]:,.0f}</b><div class="sub">@ {e["kavg"]:.3f} + ${e["kfees"]:,.2f} fees</div>'
+            kleg = (f'<b>{e["kside"]} {e["kcount"]:,.0f}</b><div class="sub">@ {e["kavg"]:.3f}</div>'
+                    f'<div class="sub">+ ${e["kfees"]:,.2f} fees</div>')
             pleg = '<br>'.join(f'<b>{p["side"]} {x["pcount"]:,.0f}</b><div class="sub">@ {p["held"]["avg"]:.3f}</div>'
                                for p, x in legs)
             locked = (f'<b class="{"up" if e["locked"] >= 0 else "down"}">{"+" if e["locked"] >= 0 else "−"}'
-                      f'${abs(e["locked"]):,.2f}</b><div class="sub">{e["locked_tot"] * 100:+.1f}% · pays '
-                      f'${e["n"]:,.0f} by {end.day} {end:%b}</div>')
+                      f'${abs(e["locked"]):,.2f}</b><div class="sub">{e["locked_tot"] * 100:+.1f}%</div>'
+                      f'<div class="sub">pays ${e["n"]:,.0f} by {end.day} {end:%b}</div>')
             sell = f'<b>{px(e["sell"])}</b><div class="sub">a pair</div>'
-            left = (f'<b>{e["tot"] * 100:+.1f}%</b><div class="sub">{pct(e["ann"])}/yr</div>'
-                    if e.get('tot') is not None else faint)
-            rec = f'<b class="{a[1]}">{a[0]}</b><div class="sub">{esc(a[2])}</div>'
+            # What holding on still earns (the old Left column) sits under Rec, which already says it, with its yearly rate
+            yr = (f'<div class="sub">{pct(e["ann"])}/yr</div>' if e['sell'] and not e['unbalanced']
+                  and e.get('tot') is not None and e.get('ann') is not None else '')
+            rec = f'<b class="{a[1]}">{a[0]}</b><div class="sub">{esc(a[2])}</div>{yr}'
         else:
             ps = loose.get(t) or []
             name = (f'<a href="{esc(k.get("url") or kalshi.WEB)}">{esc(k.get("name") or t)}</a> <span class="v">on Kalshi</span>'
@@ -2205,15 +2207,14 @@ def pair_rows(st, pheld, book):
             kleg = '<span class="faint">none held</span>'
             pleg = ('<br>'.join(f'<b>{p["side"]} {p["held"]["size"]:,.0f}</b><div class="sub">@ {p["held"]["avg"]:.3f}</div>'
                                 for p in ps) or '<span class="faint">none held</span>')
-            locked = sell = left = faint
+            locked = sell = faint
             rec = ('<b class="down">Unhedged</b><div class="sub">the Kalshi leg is gone</div>' if ps else
                    '<b>Closed</b><div class="sub">its P/L is what both legs made</div>')
         rows.append(f'<tr data-pair="{esc(t)}"><td class="n">{i}</td><td class="mkt">{name}</td>'
                     f'<td data-k="Kalshi leg">{kleg}</td><td data-k="Polymarket leg">{pleg}</td>'
-                    f'<td data-k="Cost" class="pp-cost">{faint}</td><td data-k="Value" class="pp-val">{faint}</td>'
+                    f'<td data-k="Value" class="pp-val">{faint}</td>'
                     f'<td data-k="P/L" class="pp-pl">{faint}</td><td data-k="Locked">{locked}</td>'
-                    f'<td data-k="Sell now">{sell}</td><td data-k="Left">{left}</td>'
-                    f'<td class="rec" data-k="Rec">{rec}</td></tr>')
+                    f'<td data-k="Sell now">{sell}</td><td class="rec" data-k="Rec">{rec}</td></tr>')
     return ''.join(rows)
 
 
@@ -2247,14 +2248,15 @@ def pairs_mine_html(st, rows, book, pheld=()):
             'under Locked below. Hover for each pair\'s part.</p></section>' if book else
             '<p class="note">No Profit/Loss chart today: the build had no Kalshi key to read the Kalshi legs\' fills.</p>')
     return (f'{card}<section id="pairs-mine"><h2>Your pairs</h2><p class="note">Read from your Kalshi account (read-only '
-            f'key) at {esc(at)} and your Polymarket positions. <b>Cost</b> is what both legs\' fills paid with their fees '
-            '(less any sales), <b>Value</b> both legs at the midpoints, <b>P/L</b> the difference. <b>Locked</b> is what '
-            'the pair is sure to make held to the end, against what both sides cost: a pair pays at least $1 whatever '
-            'happens, and one Kalshi position can hedge several Polymarket positions, its contracts shared among them. '
-            '<b>Sell now</b> is what both sides fetch at the bids (Kalshi\'s leg less its fee) and <b>Left</b> what '
-            'holding on still earns over that.</p><div class="box"><table id="mine"><thead><tr><th class="n">#</th>'
-            '<th class="mkt">Pair</th><th>Kalshi leg</th><th>Polymarket leg</th><th>Cost</th><th>Value</th><th>P/L</th>'
-            f'<th>Locked</th><th>Sell now</th><th>Left</th><th class="rec">Rec</th></tr></thead><tbody>{rows}</tbody>'
+            f'key) at {esc(at)} and your Polymarket positions. <b>Value</b> is both legs at the midpoints, with their '
+            'cost under it: what both legs\' fills paid with their fees (less any sales). <b>P/L</b> is the difference. '
+            '<b>Locked</b> is what the pair is sure to make held to the end, against what both sides cost: a pair pays at '
+            'least $1 whatever happens, and one Kalshi position can hedge several Polymarket positions, its contracts '
+            'shared among them. <b>Sell now</b> is what both sides fetch at the bids (Kalshi\'s leg less its fee); '
+            '<b>Rec</b> says what holding on still earns over that, and its yearly rate.</p><div class="box">'
+            '<table id="mine"><thead><tr><th class="n">#</th><th class="mkt">Pair</th><th>Kalshi leg</th>'
+            '<th>Polymarket leg</th><th>Value</th><th>P/L</th><th>Locked</th><th>Sell now</th><th class="rec">Rec</th>'
+            f'</tr></thead><tbody>{rows}</tbody>'
             '</table></div></section>')
 
 
@@ -4163,8 +4165,9 @@ h2 { font-family: var(--display); font-weight: 700; font-size: 22px; line-height
 .pnl-tip[hidden] { display: none; }  /* display: grid above would otherwise show the empty tip over the card's head */
 .pnl-tip .t { color: var(--muted); }
 .pnl-tip .r { display: flex; justify-content: space-between; gap: 16px; }
-#mine td.mkt { min-width: 300px; }
+#mine th.mkt, #mine td.mkt { min-width: 240px; }
 #mine td.rec { text-align: left; white-space: normal; min-width: 130px; font-family: var(--body); }
+#mine th.rec { text-align: left; }
 #mine .ink { color: var(--ink); } #mine .warn { color: var(--warn-ink); }
 @media (max-width: 640px) { .wrap { padding: 18px 12px 56px; } label.only { margin-left: 0; } th.mkt, td.mkt { min-width: 240px; } }
 </style></head>
@@ -4208,7 +4211,7 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
 <script>
 // The pairs' Profit/Loss card and Your pairs table (pair_book() and pair_rows() in hunt.py). The chart is the build's
 // hourly P/L of every pair, both venues; Refresh (window.pairsLive) prices the legs held now at live midpoints and
-// puts that on as the last point, and redoes each pair's Cost, Value and P/L.
+// puts that on as the last point, and redoes each pair's Value (with its cost under it) and P/L.
 (() => {
   const D = JSON.parse(document.getElementById('pairs-data').textContent), B = D.book;
   const card = document.getElementById('pairs-pnl');
@@ -4236,8 +4239,7 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
       const k = tr.dataset.pair;
       if (!(k in B.cash)) continue;
       const cost = costOf(k), value = valueOf(k, marks), pl = value - cost, held = (B.legs[k] || []).length;
-      tr.querySelector('.pp-cost').innerHTML = held ? `<b>${usd(cost)}</b><div class="sub">both legs, fees in</div>` : '<span class="faint">–</span>';
-      tr.querySelector('.pp-val').innerHTML = held ? `<b>${usd(value)}</b><div class="sub">at the mid${live ? 's now' : 's'}</div>` : '<span class="faint">–</span>';
+      tr.querySelector('.pp-val').innerHTML = held ? `<b>${usd(value)}</b><div class="sub">cost ${usd(cost)}</div>` : '<span class="faint">–</span>';
       tr.querySelector('.pp-pl').innerHTML = `<b class="${tone(pl)}">${usd(pl, true)}</b>` +
         (held && cost > 0 ? `<div class="sub ${tone(pl)}">${pl >= 0 ? '+' : '−'}${Math.abs(pl / cost * 100).toFixed(2)}%</div>` : '<div class="sub">realized</div>');
     }
