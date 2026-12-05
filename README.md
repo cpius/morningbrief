@@ -317,6 +317,12 @@ pairs, halt). It commits only when something happens, plus about once an hour so
   on paper, a pair without it is logged "awaiting approval".
 - **Halts** (no new pairs until `halt` is deleted from `state.json` on `bot-log`): 3 checks in a row without prices or
   cash, or the nightly review changing an open paper pair's relation, check or rejection.
+- **Pages.** https://morningbrief.dorup.dk/bot/ (the paper log: status, cash, closest pair, paper pairs, events) and
+  `/bot/runs/` (the last 100 runs with result, duration, the gap since the run before, the log commit each saved, and a
+  link to its console). They are static files in `bot/www/` that `deploy.body()` adds to every deploy (whatever `site/`
+  holds under `bot/`), and read the log in the browser from raw.githubusercontent.com (`?t=` skips its 5-minute cache)
+  and the runs from GitHub's API, unauthenticated: 60 reads an hour per network, one for the log page and two for the
+  runs page. The brief's top menu has a "Pair bot ↗" tab (`hunt.py` nav).
 - **Cash.** Polymarket's from chain (pUSD `0xc011a7e1…` on Polygon, public nodes); Kalshi's from `/portfolio/balance` with
   the read-only key in the repo secrets `KALSHI_KEY_ID` and `KALSHI_PRIVATE_KEY` (same format as the routine's). Without
   them the bot sizes on Polymarket cash alone and says so. `LOG.md` gives Polymarket cash (public on chain anyway), never

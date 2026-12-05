@@ -2769,6 +2769,7 @@ def render(st, main, extra, noask, held, kl=None):
         tabs.append(('Kalshi', 'hunt-kalshi', (len(kl['picks']) + len(kl['pairs']) if kl else 0) + len(mine)))
     if st.get('twinpairs') and os.path.exists(os.path.join(PAIRS_SITE, 'index.html')):
         tabs.append(('All pairs ↗', '/pairs/', len(st['twinpairs'])))  # its own page (pairs_page), live prices on Refresh
+    tabs.append(('Pair bot ↗', '/bot/', None))  # the paper pair bot's log (bot/www/, added by deploy.body())
     if noask:
         tabs.append(('No sellers', 'hunt-noask', len(noask)))
     button = (f'<button type="button" class="refresh" id="hunt-refresh" data-apr="{HOLD_APR}" data-sell-depth="{SELL_DEPTH}" data-min-days="{ANN_MIN_DAYS}" '
