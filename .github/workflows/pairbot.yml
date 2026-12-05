@@ -1,0 +1,40 @@
+name: Pair bot (paper)
+# Every 5 minutes bot/pairbot.py prices the pairs on /pairs/ and logs the pair trades it would make. It places no
+# orders. The log (LOG.md, log.jsonl, state.json) lives on the bot-log branch; the rules are in bot/pairbot.py.
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [pair-bot]
+permissions:
+  contents: write
+concurrency:
+  group: pairbot
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the log
+        run: |
+          if git fetch -q --depth=1 origin bot-log:refs/remotes/origin/bot-log; then
+            git worktree add -q -B bot-log data origin/bot-log
+          else
+            git worktree add -q --orphan -b bot-log data
+          fi
+      - name: Check the pairs
+        env:
+          KALSHI_KEY_ID: ${{ secrets.KALSHI_KEY_ID }}
+          KALSHI_PRIVATE_KEY: ${{ secrets.KALSHI_PRIVATE_KEY }}
+        run: python3 bot/pairbot.py --data data
+      - name: Save the log
+        working-directory: data
+        run: |
+          git add -A
+          git diff --cached --quiet && exit 0
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "Pair bot: check at $(date -u +%FT%H:%MZ)"
+          git push -q origin bot-log

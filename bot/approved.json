@@ -1,0 +1,4 @@
+{
+ "note": "Kalshi tickers of the pairs Mads has approved for the bot. While it paper-trades, pairs not listed here are logged as 'awaiting approval'.",
+ "tickers": []
+}
