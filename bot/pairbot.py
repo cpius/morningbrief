@@ -333,16 +333,18 @@ def check(data):
         cands = [e for e in D['pairs'] if not why_not(e, done, toks, tickers, t)]
         books = poly_books(sorted({e['tok'] for e in cands})) if cands else {}
         kbooks = kalshi.books(sorted({e['ticker'] for e in cands})) if cands else {}
-        st['fails'] = 0
     except Exception as ex:
-        st['fails'] = st.get('fails', 0) + 1
+        if st.get('halt'):  # halted already: nothing more to count
+            return finish(st, events, t, sp, lp, mp)
+        st['fails'] = st.get('fails', 0) + 1  # saved every time, so the count carries to the next check
         if st['fails'] == 1:  # once per outage, not every 5 minutes
             event('error', why=f'{type(ex).__name__}: {ex}'[:300])
-        if st['fails'] >= FAIL_HALT and not st.get('halt'):
+        if st['fails'] >= FAIL_HALT:
             st['halt'] = dict(at=t.isoformat(timespec='seconds'),
                               why=f"{st['fails']} checks in a row without prices or cash ({type(ex).__name__}: {ex})"[:300])
             event('halt', why=st['halt']['why'])
-        return finish(st, events, t, sp, lp, mp)
+        return finish(st, events, t, sp, lp, mp, force=True)
+    recovered, st['fails'] = bool(st.get('fails')), 0
 
     page = {e['ticker']: e for e in D['pairs']}
     for r in open_pairs:  # the nightly review changed its mind about a pair we hold: stop and look
@@ -391,13 +393,13 @@ def check(data):
     st['view'] = dict(at=t.isoformat(timespec='seconds'), pairs=len(D['pairs']), eligible=len(cands), built=D.get('at'),
                       poly_cash=round(pc, 2), poly_free=round(pfree, 2), kalshi_checked=kc is not None,
                       kalshi_free_ok=None if kfree is None else kfree >= 1, closest=closest)
-    return finish(st, events, t, sp, lp, mp)
+    return finish(st, events, t, sp, lp, mp, force=recovered)
 
 
-def finish(st, events, t, sp, lp, mp):
-    """Save the state and the log when something happened, else the heartbeat about once an hour."""
+def finish(st, events, t, sp, lp, mp, force=False):
+    """Save the state and the log when something happened (or `force`), else the heartbeat about once an hour."""
     due = not st.get('saved') or (t - datetime.datetime.fromisoformat(st['saved'])).total_seconds() >= HEARTBEAT - 60
-    if not events and not due and os.path.exists(mp):
+    if not events and not due and not force and os.path.exists(mp):
         return 0
     st['saved'] = t.isoformat(timespec='seconds')
     save(sp, st)
