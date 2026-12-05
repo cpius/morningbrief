@@ -288,6 +288,27 @@ it ("All pairs ↗"), and so does the Kalshi part.
   A deploy built some other way than `deploy.body()` must carry the same `vercel.json`, or the page falls back to the
   build's Kalshi prices. Moved costs flash and show the change in cents.
 
+### Pair bot, paper trading (`bot/pairbot.py`, branch `bot-log`)
+
+Since 5 Dec 2026 (Mads's request) a bot checks the pairs on `/pairs/` every 5 minutes and logs the pair trades it would
+make. It places no orders and holds no trading key: the log is for judging the rules before any real trading. It runs
+on GitHub Actions (`.github/workflows/pairbot.yml`, free on this public repo; GitHub's schedule can slip to every 10–15
+minutes) and keeps its log on the `bot-log` branch: `LOG.md` to read, `log.jsonl` (every event) and `state.json` (paper
+pairs, halt). It commits only when something happens, plus about once an hour so `LOG.md` shows the last check.
+
+- **Rules** (the docstring of `bot/pairbot.py` has them all): buy only, never sell; only pairs the routine checked and
+  didn't reject, the way round their rules allow; one buy per pair and nothing in a market you already hold (no top-ups);
+  every pair bought makes 2% to resolution after both fees and 30% a year at the last pair's price; full order books,
+  levels under one share or contract passed over; only free cash (Polymarket pUSD in the wallet, Kalshi cash, less open
+  paper pairs), no other cap; no new pair within 2 days of an end. New pairs need Mads's approval (`bot/approved.json`);
+  on paper, a pair without it is logged "awaiting approval".
+- **Halts** (no new pairs until `halt` is deleted from `state.json` on `bot-log`): 3 checks in a row without prices or
+  cash, or the nightly review changing an open paper pair's relation, check or rejection.
+- **Cash.** Polymarket's from chain (pUSD `0xc011a7e1…` on Polygon, public nodes); Kalshi's from `/portfolio/balance` with
+  the read-only key in the repo secrets `KALSHI_KEY_ID` and `KALSHI_PRIVATE_KEY` (same format as the routine's). Without
+  them the bot sizes on Polymarket cash alone and says so. `LOG.md` gives Polymarket cash (public on chain anyway), never
+  Kalshi's amount.
+
 ### Polymarket view (`positions_page`, `/positions/`)
 
 Since 3 Dec 2026 (Mads's request) https://morningbrief.dorup.dk/positions/ lists the open positions the way
