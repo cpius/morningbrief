@@ -170,6 +170,7 @@ Edge/σ, Depth and Rec from the books (`REFRESH_JS`'s `pick()`).
     python3 hunt/hunt.py ingest   # full review: read the research subagents' fair values, print MISSING/FLAG/BOOK DIFF
     python3 hunt/hunt.py smart    # smart-money share (top-20 holders scored by leaderboard PnL)
     python3 hunt/hunt.py kpeek|kset ...   # Kalshi: a market's rules, prices and twin; confirm or reject its review
+    python3 hunt/hunt.py kcheck   # Kalshi: the pairs whose rules the routine should check today, closest to paying first
     python3 hunt/hunt.py pair <ticker> <market id> --rel ... --why ...   # a Kalshi position hedges a held one (--drop forgets it)
     python3 hunt/hunt.py build    # hunt/work/section.html (refresh.py puts it on the brief), site/hunt/*.json
 
@@ -222,6 +223,8 @@ is on Polymarket, so Kalshi picks stay out of the book (no positions, smart mone
    happens, for 1% or more under $1 after both fees and 10% a year: same rules either way round, a wider YES with the
    narrower one's NO) and `CHEAPER` (a book pick whose same-rules twin costs less on Kalshi). The routine checks them
    with `kpeek` and records `kset K:<ticker> --fair <YES> --twin <rel> --why ...` or `kset ... --reject <why>`.
+   Then `kcheck` lists the other pairs worth a rules check (below), which the routine confirms with
+   `kset K:<ticker> --twin <rel> --why ...` (no `--fair`: the rules only).
 5. `build` fetches live Kalshi and Polymarket prices for those and renders the Kalshi part (tab "Kalshi"): pairs,
    Kalshi picks (at most 40), and book picks that are cheaper on Kalshi, each marked Checked or Reviewer only.
 
@@ -287,6 +290,16 @@ it ("All pairs ↗"), and so does the Kalshi part.
   `site/` and `deep.pull_site()` skips it) rewrites that path to `https://api.elections.kalshi.com/trade-api/v2/markets`.
   A deploy built some other way than `deploy.body()` must carry the same `vercel.json`, or the page falls back to the
   build's Kalshi prices. Moved costs flash and show the change in cents.
+- **Checked.** A pair is Checked when the routine itself read both rule texts that morning and confirmed the relation:
+  a full `kset` (with `--fair`) or a rules-only one (`kset K:<ticker> --twin same|wider|narrower|different --why ...`,
+  which leaves the reviewer's fair value unconfirmed, so it adds no Kalshi pick). Otherwise it is Reviewer only. A check
+  lasts a day: `ingest` replaces each Kalshi review with the night's new one, so the routine checks again each morning.
+  The pair bot trades only checked pairs, so since 5 Dec 2026 step 6c2 of the routine works through `kcheck` after the
+  PAIR lines: every pair not checked or rejected that Mads holds (`st['pairs']`), that the paper bot holds (its
+  `state.json` on `bot-log`, since it halts when an open pair loses its check), or that costs at most
+  `PAIR_CHECK_GAP` (3¢) over what would make it a PAIR line (`pair_bar()`: `PAIR_MIN` and `PAIR_ANN` to the later
+  end) at the scan's prices, closest first, at most `PAIR_CHECK_MAX` (40). Long-dated pairs never come close to 10% a
+  year, so most of the 100 or so pairs are left out (33 listed on 5 Dec). `twin different` drops a pair from the page.
 
 ### Pair bot, paper trading (`bot/pairbot.py`, branch `bot-log`)
 

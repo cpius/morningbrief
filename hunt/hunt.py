@@ -19,6 +19,8 @@ from the live site, so the cloud routine needs no git push. The repo copy hunt/s
     python3 hunt/hunt.py kpeek <K:ticker>     # a Kalshi market: rules, live prices, its Polymarket twin, its review
     python3 hunt/hunt.py kset <K:ticker> --fair F --twin same|wider|narrower|different --why W   # confirm a Kalshi review
     python3 hunt/hunt.py kset <K:ticker> --reject W                                             # ... or set it aside
+    python3 hunt/hunt.py kcheck [--gap 0.03] [--max 40]   # the pairs whose rules to check today (after ingest)
+    python3 hunt/hunt.py kset <K:ticker> --twin same|wider|narrower|different --why W   # ... confirm the rules only
     python3 hunt/hunt.py pair <ticker> <Polymarket market id> --rel same|wider|narrower --why W  # a Kalshi position hedges a held one
     python3 hunt/hunt.py pair <ticker> --drop                                                   # ... or forget that
     python3 hunt/hunt.py build                # write the brief's hunt section (hunt/work/section.html) and site/hunt/*.json
@@ -61,7 +63,7 @@ pair_advice): its Rec and hold-vs-sell figures compare what both legs sell for n
 whatever the leg's own fair value says.
 Only the standard library is used.
 """
-import argparse, datetime, glob, gzip, html, json, os, re, shutil, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import argparse, copy, datetime, glob, gzip, html, json, os, re, shutil, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
@@ -113,6 +115,9 @@ CHEAPER_MIN = 0.01      # a book pick is "cheaper on Kalshi" from this much a sh
 PAIRS_KEEP_DAYS = 30    # the pairs page keeps a pair this long after a scan last matched it
 KALSHI_PROXY = '/kalshi-api/markets'  # the site forwards this to Kalshi's /markets (deploy.VERCEL_JSON) for the pairs page
 PAIR_MIN_LOT = 1        # the pairs page passes over book levels of less than one share or contract
+PAIR_CHECK_GAP = 0.03   # kcheck lists unchecked pairs costing at most this much over what would clear PAIR_MIN and PAIR_ANN
+PAIR_CHECK_MAX = 40     # ... and at most this many of them, closest first
+BOT_STATE = 'https://raw.githubusercontent.com/cpius/morningbrief/bot-log/state.json'  # the paper pair bot's pairs
 SMART_PNL = 50_000      # all-time PnL that counts as smart money
 SMART_MIN_USD = 300     # hide the smart-money share below this much smart money
 WALLET_TTL_DAYS = 30
@@ -1127,6 +1132,13 @@ TWIN_RELS = ('same', 'wider', 'narrower', 'different')  # a Kalshi market's rule
 REL_TEXT = {'same': 'same rules', 'wider': 'Kalshi YES covers more', 'narrower': 'Polymarket YES covers more'}
 
 
+def rules_checked(r):
+    """Whether the routine itself confirmed how a Kalshi review's market compares with its twin: a full check (kset with
+    --fair) or one of the rules only (kset --twin without --fair, for kcheck's pairs). Either lasts until the next
+    night's review replaces it."""
+    return bool(r and (r.get('checked') or r.get('twin_checked')))
+
+
 def kalshi_costs(k, q):
     """((YES cost, YES ask), (NO cost, NO ask)) of Kalshi market k at quotes q; a cost is the ask plus Kalshi's taker
     fee, None where nobody sells."""
@@ -1195,7 +1207,7 @@ def kalshi_lists(st, kq, pq, since=None):
                 if tot >= PAIR_MIN and ann >= PAIR_ANN:
                     pairs.append(dict(id=kid, name=k['name'], url=k['url'], pid=pid, pq=t['q'], purl=t['url'], rel=rel,
                                       kside=kside, kask=kask, kcost=kc, pside=pside, pask=pask, pcost=pc, cost=c, tot=tot,
-                                      ann=ann, end=last, checked=bool(r.get('checked'))))
+                                      ann=ann, end=last, checked=rules_checked(r)))
     for b in st['picks']:
         kid = by_twin.get(b['id'])
         if not kid or b.get('closed') or not b.get('ask') or b.get('fair') is None:
@@ -1271,7 +1283,8 @@ def cmd_kpeek(a):
     print(f"RULES: {m.get('rules_primary')}\n{m.get('rules_secondary') or ''}")
     r = (st.get('reviews') or {}).get(kid)
     if r:
-        print(f"REVIEW {r['day']}: fair YES {r['fair']}{' (checked)' if r.get('checked') else ''}"
+        print(f"REVIEW {r['day']}: fair YES {r['fair']}"
+              f"{' (checked)' if r.get('checked') else ' (rules checked)' if r.get('twin_checked') else ''}"
               f"{', twin ' + r['twin'] if r.get('twin') else ''}{', REJECTED: ' + r['rejected'] if r.get('rejected') else ''}"
               f" | {r['why']}")
     if k.get('twin'):
@@ -1284,7 +1297,9 @@ def cmd_kpeek(a):
 
 def cmd_kset(a):
     """Confirm a Kalshi market's review after checking it (fair value of YES, how its rules compare with its twin's), or
-    set it aside for today with --reject. The next day's review replaces either."""
+    set it aside for today with --reject. With --twin and --why but no --fair it confirms the rules relation only (a
+    pair from kcheck): the pair counts as checked, the reviewer's fair value stays unconfirmed. The next day's review
+    replaces all of these."""
     st = load()
     kid = kid_of(a.ticker)
     k = ((st.get('kalshi') or {}).get('markets') or {}).get(kid)
@@ -1297,6 +1312,18 @@ def cmd_kset(a):
             sys.exit(f'{kid} has no review to reject')
         r.update(rejected=a.reject, day=str(TODAY))
         r.pop('checked', None)
+        r.pop('twin_checked', None)
+    elif a.fair is None and a.twin:
+        if not r:
+            sys.exit(f'{kid} has no review whose rules relation to confirm (give --fair and --why for a full check)')
+        if not a.why:
+            sys.exit('kset --twin without --fair needs --why (how the two rule texts compare)')
+        if not k.get('twin'):
+            sys.exit(f'{kid} has no Polymarket twin')
+        r.update(twin=a.twin, twin_checked=str(TODAY), twin_why=a.why)  # a rejection, if any, stands
+        write(STATE, st)
+        print(f"{kid} rules checked, twin {a.twin}{' (no pair: it leaves the pairs list)' if a.twin not in REL_TEXT else ''}")
+        return
     else:
         if a.fair is None or not a.why:
             sys.exit('kset needs --fair and --why (or --reject)')
@@ -1368,7 +1395,7 @@ def sync_kalshi(st, ladders=False):
         if p and not r.get('rejected') and pair_ok(k['side'], p['side'], r.get('twin')):
             pairs[t] = dict(pid=p['id'], rel=r['twin'], why=r.get('why') or '', at=at_now(), auto=True)
             print(f"PAIR NEW {t}: Kalshi {k['side']} {k['count']:,.0f} + Polymarket {p['side']} {p['held']['size']:,.0f} "
-                  f"({p['name']}), rules {r['twin']}{' (checked)' if r.get('checked') else ' (reviewer only: check them)'}")
+                  f"({p['name']}), rules {r['twin']}{' (checked)' if rules_checked(r) else ' (reviewer only: check them)'}")
         else:
             print(f"KALSHI UNPAIRED {t}: {k['side']} {k['count']:,.0f} contracts and no held Polymarket leg known to hedge "
                   f"them; check with `kpeek {t}`, then `pair {t} <Polymarket market id> --rel ... --why ...`")
@@ -1543,8 +1570,8 @@ def pair_list(st):
         reg[k['ticker']] = dict(
             old or {}, ticker=k['ticker'], kname=k['name'], kurl=k['url'], kend=k['end'], mult=k.get('mult', 1.0),
             pid=pid, pname=t['q'], purl=t['url'], pend=t['end'], fee=t.get('fee'), rel=rel,
-            checked=bool(r.get('checked')), rejected=r.get('rejected'), why=r.get('why'), rday=r.get('day'),
-            first=(old or {}).get('first') or day, seen=day,
+            checked=rules_checked(r), rejected=r.get('rejected'), why=r.get('twin_why') or r.get('why'),
+            rday=r.get('day'), first=(old or {}).get('first') or day, seen=day,
             kq={x: k.get(x) for x in ('yes_bid', 'yes_ask', 'no_bid', 'no_ask')}, pq=dict(bid=t['bid'], ask=t['ask']))
     picks = {p['id']: p for p in st['picks']}
     for tk, h in (st.get('pairs') or {}).items():
@@ -1599,6 +1626,64 @@ def pair_cost(e):
             if best is None or c < best[0]:
                 best = (c, side)
     return best
+
+
+def pair_bar(e):
+    """The most pair e may cost, both fees in, and still make PAIR_MIN to resolution and PAIR_ANN a year (per_year, to
+    the later of its two ends): what makes it a PAIR line."""
+    days = max((datetime.date.fromisoformat(max(e['kend'], e['pend'])) - TODAY).days, 1)
+    return 1 / (1 + max(PAIR_MIN, PAIR_ANN * max(days, ANN_MIN_DAYS) / 365))
+
+
+def bot_open_pairs():
+    """Kalshi tickers of the paper pair bot's open pairs (bot/pairbot.py; its state lives on the bot-log branch), or an
+    empty set when it can't be read."""
+    try:
+        return {r['ticker'] for r in get(BOT_STATE, tries=3).get('pairs') or [] if r.get('status') == 'open'}
+    except Exception as e:
+        print(f"kcheck: the pair bot's open pairs unavailable ({e!r})")
+        return set()
+
+
+def pairs_to_check(st, gap=PAIR_CHECK_GAP, bot=()):
+    """The pairs worth the routine's own rules check today, most urgent first: every pair of today's pair_list() (from
+    today's reviews and the scan's prices; st is left as it is) that the routine hasn't checked or rejected and that
+    is held by Mads (st['pairs']) or the paper bot (`bot`, tickers), or costs at most `gap` over its pair_bar(), so that
+    a small move would make it a PAIR line. The bot trades only checked pairs and halts when an open one loses its
+    check, and checks last a day (each night's review replaces them), so the list starts afresh every morning."""
+    reg = pair_list(dict(st, twinpairs=copy.deepcopy(st.get('twinpairs') or {})))
+    out = []
+    for tk, e in reg.items():
+        if e['checked'] or e.get('rejected'):
+            continue
+        c, bar = pair_cost(e), pair_bar(e)
+        over = c[0] - bar if c else None
+        why = 'held' if e.get('held') else 'bot' if tk in bot else None
+        if why or (over is not None and over <= gap):
+            out.append(dict(e, cost=c[0] if c else None, kside=c[1] if c else None, bar=bar, over=over, keep=why))
+    out.sort(key=lambda x: (not x['keep'], x['over'] if x['over'] is not None else 9, x['ticker']))
+    return out
+
+
+def cmd_kcheck(a):
+    """Print the pairs for the routine to check (pairs_to_check), held ones first, then the closest to a PAIR line, at
+    most --max in all. Run it after ingest, so today's reviews are in."""
+    st = load()
+    todo = pairs_to_check(st, a.gap, bot_open_pairs())
+    keep = [x for x in todo if x['keep']]
+    show = keep + [x for x in todo if not x['keep']][:max(a.max - len(keep), 0)]
+    print(f"kcheck: {len(todo)} pairs to check (not checked or rejected; held, or within {a.gap * 100:.0f}¢ of making "
+          f"{PAIR_MIN * 100:.0f}% and {PAIR_ANN * 100:.0f}% a year at the scan's prices)"
+          f"{f', the first {len(show)} listed' if len(show) < len(todo) else ''}")
+    for x in show:
+        if x['cost']:
+            way = (f"Kalshi {x['kside']} + Polymarket {'NO' if x['kside'] == 'YES' else 'YES'} {x['cost']:.3f}, "
+                   f"{x['over'] * 100:+.1f}¢ over {x['bar']:.3f}")
+        else:
+            way = 'no asks at the scan'
+        tag = f" [{x['keep']}]" if x['keep'] else ''
+        print(f"CHECK {way}; reviewer says {x['rel']}; ends Kalshi {x['kend']}, Polymarket {x['pend']}{tag} | "
+              f"kpeek {x['ticker']} | {x['kname']} ~ {x['pname']}")
 
 
 def favicon():
@@ -4326,6 +4411,8 @@ def main():
     s = sub.add_parser('kpeek'); s.add_argument('ticker'); s.set_defaults(f=cmd_kpeek)
     s = sub.add_parser('kset'); s.add_argument('ticker'); s.add_argument('--fair', type=float); s.add_argument('--why')
     s.add_argument('--twin', choices=TWIN_RELS); s.add_argument('--reject'); s.set_defaults(f=cmd_kset)
+    s = sub.add_parser('kcheck'); s.add_argument('--gap', type=float, default=PAIR_CHECK_GAP)
+    s.add_argument('--max', type=int, default=PAIR_CHECK_MAX); s.set_defaults(f=cmd_kcheck)
     s = sub.add_parser('pair'); s.add_argument('ticker'); s.add_argument('pid', nargs='?')
     s.add_argument('--rel', choices=('same', 'wider', 'narrower')); s.add_argument('--why'); s.add_argument('--drop', action='store_true')
     s.set_defaults(f=cmd_pair)
