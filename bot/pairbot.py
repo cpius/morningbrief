@@ -468,7 +468,7 @@ def render(st, lp):
             out.append(f"| {cph(r['at'])} | [{r['kname']}]({r['kurl']}) / [{r['pname']}]({r['purl']}) | {legs(r)} | "
                        f"{r['n']:,.2f} | ${r['cost']:,.2f} | {pct(r['tot'])} | {yr(r['ann'])} | {r['ends']} | {status} |")
         opened = [r for r in st['pairs'] if r.get('status') == 'open']
-        out += ['', f"Open: {len(opened)} pairs, ${sum(r['cost'] for r in opened):,.2f} tied up. "
+        out += ['', f"Open: {len(opened)} paper pair{'' if len(opened) == 1 else 's'}, ${sum(r['cost'] for r in opened):,.2f} tied up. "
                     f"Settled P/L: ${sum(r.get('pnl') or 0 for r in st['pairs']):,.2f}.", '']
     else:
         out += ['None yet.', '']
