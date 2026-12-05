@@ -241,9 +241,11 @@ def match(kalshi, poly):
     return out
 
 
-def quotes(tickers):
+def quotes(tickers, min_size=0):
     """Live prices for some Kalshi markets: {ticker: dict(yes_bid, yes_ask, no_bid, no_ask, yes_bid_size, yes_ask_size,
-    status, result)}. A NO ask is a YES bid the other way round, so its size is yes_bid_size."""
+    status, result)}. A NO ask is a YES bid the other way round, so its size is yes_bid_size. With min_size, a best
+    level holding fewer contracts than that is passed over: those markets' books are read and the best level of at
+    least min_size is quoted instead (none left: no quote on that side)."""
     out, tickers = {}, sorted(set(tickers))
     for i in range(0, len(tickers), 50):
         part = ','.join(tickers[i:i + 50])
@@ -252,7 +254,35 @@ def quotes(tickers):
                                     no_bid=_f(m.get('no_bid_dollars')), no_ask=_f(m.get('no_ask_dollars')),
                                     yes_bid_size=_f(m.get('yes_bid_size_fp')), yes_ask_size=_f(m.get('yes_ask_size_fp')),
                                     status=m.get('status'), result=m.get('result') or '')
+    thin = [t for t, q in out.items() if min_size and any(q[s] and q[s] < min_size for s in ('yes_bid_size', 'yes_ask_size'))]
+    try:
+        for t, book in books(thin).items():
+            out[t].update(top(book, min_size))
+    except Exception as ex:  # those keep Kalshi's own best level
+        print(f'kalshi: order books unavailable ({ex!r})')
     return out
+
+
+def books(tickers):
+    """Order books for some Kalshi markets: {ticker: orderbook_fp}, whose yes_dollars and no_dollars are the bids on
+    each side as [price, size] pairs, best last."""
+    out = {}
+    for i in range(0, len(tickers), 50):
+        q = '&'.join('tickers=' + urllib.parse.quote(t) for t in tickers[i:i + 50])
+        for b in get(f'{API}/markets/orderbooks?{q}').get('orderbooks') or []:
+            out[b['ticker']] = b.get('orderbook_fp') or {}
+    return out
+
+
+def top(book, min_size=0):
+    """The best bids and asks of an order book (books()), passing over levels of fewer than min_size contracts. An
+    ask on one side is a bid on the other: YES ask = 1 − the best NO bid, with its size."""
+    def best(levels):
+        ok = [(_f(p), _f(s)) for p, s in levels or [] if _f(p) and (_f(s) or 0) >= max(min_size, 1e-9)]
+        return max(ok) if ok else (None, None)
+    (yb, ybs), (nb, nbs) = best(book.get('yes_dollars')), best(book.get('no_dollars'))
+    one = lambda x: round(1 - x, 4) if x is not None else None
+    return dict(yes_bid=yb, no_bid=nb, yes_ask=one(nb), no_ask=one(yb), yes_bid_size=ybs, yes_ask_size=nbs)
 
 
 
