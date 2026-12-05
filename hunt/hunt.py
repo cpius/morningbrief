@@ -141,6 +141,7 @@ CHEAPER_MIN = 0.01      # a book pick is "cheaper on Kalshi" from this much a sh
 PAIRS_KEEP_DAYS = 30    # the pairs page keeps a pair this long after a scan last matched it
 KALSHI_PROXY = '/kalshi-api/markets'  # the site forwards this to Kalshi's /markets (deploy.VERCEL_JSON) for the pairs page
 PAIR_MIN_LOT = 1        # the pairs page passes over book levels of less than one share or contract
+PAIR_DEPTH = 12         # ... and keeps this many ask levels a side of each leg's book, for its depth rows
 PAIR_CHECK_GAP = 0.03   # kcheck lists unchecked pairs costing at most this much over what would clear PAIR_MIN and PAIR_ANN
 PAIR_CHECK_MAX = 40     # ... and at most this many of them, closest first
 BOT_STATE = 'https://raw.githubusercontent.com/cpius/morningbrief/bot-log/state.json'  # the paper pair bot's pairs
@@ -2099,9 +2100,10 @@ def pair_list(st):
     return reg
 
 
-def poly_books(tokens, min_size=0):
+def poly_books(tokens, min_size=0, depth=0):
     """Polymarket's best bid and ask with their sizes, for some tokens: {token: dict(bid, ask, bid_size, ask_size)}.
-    Levels of fewer than min_size shares are passed over."""
+    Levels of fewer than min_size shares are passed over. With depth, each also carries the asks of YES (ya) and of NO
+    (na: 1 − the YES bids), best first, at most depth levels each, as [price, size]."""
     out = {}
     for i in range(0, len(tokens), 100):
         body = json.dumps([{'token_id': t} for t in tokens[i:i + 100]]).encode()
@@ -2113,6 +2115,9 @@ def poly_books(tokens, min_size=0):
                 asks = sorted((float(x['price']), float(x['size'])) for x in b.get('asks') or [] if float(x['size']) >= min_size)
                 out[b['asset_id']] = dict(bid=bids[0][0] if bids else None, bid_size=bids[0][1] if bids else None,
                                           ask=asks[0][0] if asks else None, ask_size=asks[0][1] if asks else None)
+                if depth:
+                    out[b['asset_id']].update(ya=[[p, z] for p, z in asks[:depth]],
+                                              na=[[round(1 - p, 4), z] for p, z in bids[:depth]])
     return out
 
 
@@ -2220,11 +2225,14 @@ def pairs_page(st, pheld=()):
     mine_rows = pair_rows(st, pheld, book)
     if not reg and not mine_rows:
         return reg
+    depth = {}  # each leg's ask ladders (ya, na) for the depth rows: the page's only, never the state's
     try:
-        live = kalshi.quotes(sorted({e['ticker'] for e in reg.values()}), PAIR_MIN_LOT)
+        live = kalshi.quotes(sorted({e['ticker'] for e in reg.values()}), PAIR_MIN_LOT, PAIR_DEPTH)
         for e in reg.values():
             if e['ticker'] in live:
-                e['kq'] = live[e['ticker']]
+                q = dict(live[e['ticker']])
+                depth[('k', e['ticker'])] = {s: q.pop(s) for s in ('ya', 'na') if s in q}
+                e['kq'] = q
     except Exception as ex:
         print(f"pairs: Kalshi prices unavailable ({ex!r}); the page opens with the scan's")
     try:
@@ -2241,17 +2249,21 @@ def pairs_page(st, pheld=()):
             if len(toks) == 2:
                 e['tok'] = toks[outs.index('Yes')] if 'Yes' in outs else toks[0]  # the YES token
             e['pclosed'] = bool(m.get('closed'))
-        bk = poly_books(sorted({e['tok'] for e in reg.values() if e.get('tok')}), PAIR_MIN_LOT)
+        bk = poly_books(sorted({e['tok'] for e in reg.values() if e.get('tok')}), PAIR_MIN_LOT, PAIR_DEPTH)
         for e in reg.values():
             if e.get('tok') in bk:
-                e['pq'] = bk[e['tok']]
+                q = dict(bk[e['tok']])
+                depth[('p', e['tok'])] = {s: q.pop(s) for s in ('ya', 'na') if s in q}
+                e['pq'] = q
     except Exception as ex:
         print(f"pairs: Polymarket prices unavailable ({ex!r}); the page opens with the scan's")
-    rows = sorted(reg.values(), key=lambda e: ((pair_cost(e) or (9,))[0], e['key']))
+    rows = [dict(e, kq={**(e.get('kq') or {}), **depth.get(('k', e['ticker']), {})},
+                 pq={**(e.get('pq') or {}), **depth.get(('p', e.get('tok')), {})})
+            for e in sorted(reg.values(), key=lambda e: ((pair_cost(e) or (9,))[0], e['key']))]
     kal = (st.get('paired') or {}).get('kalshi') or {}  # the chart's names for the pairs: their Kalshi questions
     names = {t: re.sub(r'^Will |\?$', '', (kal.get(t) or {}).get('name') or t) for t in (book or {}).get('by', {})}
     data = dict(at=at_now(), day=str(TODAY), taker=kalshi.TAKER, min_tot=PAIR_MIN, min_ann=PAIR_ANN, rel_text=REL_TEXT,
-                min_days=ANN_MIN_DAYS, proxy=KALSHI_PROXY, min_lot=PAIR_MIN_LOT, pairs=rows, book=book, book_names=names)
+                min_days=ANN_MIN_DAYS, proxy=KALSHI_PROXY, min_lot=PAIR_MIN_LOT, depth=PAIR_DEPTH, pairs=rows, book=book, book_names=names)
     os.makedirs(PAIRS_SITE, exist_ok=True)
     blob = json.dumps(data, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
     with open(os.path.join(PAIRS_SITE, 'index.html'), 'w') as fh:
@@ -4370,6 +4382,8 @@ h1 { font-family: var(--display); font-weight: 700; font-size: clamp(28px, 5vw, 
 #pairs-at { font-family: var(--mono); font-size: 12px; color: var(--muted); }
 #pairs-counts { font-size: 13.5px; }
 label.only { font-size: 13.5px; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; cursor: pointer; margin-left: auto; }
+label.only + label.only { margin-left: 0; }
+label.only select { font: 500 13px var(--body); color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 2px 4px; }
 .box { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; overflow-x: auto; margin: 10px 0 14px; }
 table { width: 100%; border-collapse: collapse; }
 th { text-align: right; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600;
@@ -4392,6 +4406,13 @@ td b { font-weight: 600; }
 .held { color: var(--surface); background: var(--ink); }
 .why { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 tr.clear td:first-child { box-shadow: inset 3px 0 0 var(--up); }
+tr.deep td:not(.n):not(.mkt), tr.depth td { border-bottom: 0; padding-bottom: 4px; }
+tr.depth td { padding-top: 4px; }
+tr.depth.last td { border-bottom: 1px solid var(--rule); padding-bottom: 10px; }
+tr.depth:last-child td { border-bottom: 0; }
+tr.depth b { font-weight: 500; }
+tr.depth .same { color: var(--faint); }
+#pairs th.mkt, #pairs td.mkt { min-width: 300px; }
 tr.dim td:not(.mkt) { color: var(--faint); } tr.dim td:not(.mkt) b { font-weight: 500; }
 .r3 b { color: var(--up); } .r2 b { color: color-mix(in srgb, var(--up) 75%, var(--ink)); } .r0 b { color: var(--muted); }
 .up { color: var(--up); } .down { color: var(--down); }
@@ -4444,6 +4465,8 @@ __INTRO__
   <button type="button" id="pairs-refresh" title="Fetch both legs' order books again: Kalshi's quotes and Polymarket's books"><span aria-hidden="true">↻</span><span class="lbl">Refresh</span><span class="when"></span></button>
   <span id="pairs-counts"></span>
   <span id="pairs-at">Prices from the build at __BUILT__</span>
+  <label class="only" title="Rows under each pair that costs under $1: the next pairs both books hold, at worse prices">Depth
+    <select id="pairs-depth"><option value="0">none</option><option value="3">3 rows</option><option value="5" selected>5 rows</option><option value="10">10 rows</option></select></label>
   <label class="only"><input type="checkbox" id="pairs-under"> Under $1 only</label>
 </div>
 __MINE__
@@ -4455,9 +4478,13 @@ comes true; two YES of which one always comes true pair YES with YES ($2 if both
 pair NO with NO ($2 if neither does). Each pays at least $1 whatever happens, as long as both rule texts resolve as
 read. A Kalshi market can be in several pairs, one for each Polymarket market. <b>Cost</b> is both best asks with
 their taker fees (Kalshi 7% × p × (1 − p) a contract, Polymarket the market's own rate), the cheaper way round where both work.
-<b>Size</b> is how many pairs those two asks hold. Book levels of less than one share or contract are passed over,
+<b>Size</b> is how many pairs those two asks hold, and what they cost. Book levels of less than one share or contract are passed over,
 so the best ask is the best one with at least that much behind it. <b>Per yr</b> counts to the later of the two ends. A green edge marks
-a pair that makes 1% and 10% a year; <b>Reviewer only</b> means the routine hasn't re-read the rules itself.</p>
+a pair that makes 1% and 10% a year; <b>Reviewer only</b> means the routine hasn't re-read the rules itself. Under a pair that
+costs under $1 come rows further down both books (<b>Depth</b> sets how many): each is the next batch of pairs the two books
+hold, at the next ask on one leg (a price in grey is the level above it, not used up yet), with that batch's own cost,
+return and yearly rate; under its Cost and Return, the average over every pair down to it. A depth row's Size counts
+every pair down to it, with what they cost.</p>
 <div class="box"><table id="pairs">
 <thead><tr><th class="n">#</th><th class="mkt">Pair</th>
 <th title="The Kalshi side to buy and its best ask of at least one contract; under it the cost with Kalshi's fee and the contracts at that ask">Kalshi leg</th>
@@ -4465,7 +4492,7 @@ a pair that makes 1% and 10% a year; <b>Reviewer only</b> means the routine hasn
 <th data-sort="cost" data-first="asc" title="Both legs with their fees: the pair pays at least $1">Cost</th>
 <th data-sort="tot" data-first="desc" title="1 ÷ cost − 1, held to the end">Return</th>
 <th data-sort="ann" data-first="desc" aria-sort="descending" title="Return ÷ years to the later end (at least 14 days)">Per yr ▾</th>
-<th data-sort="size" data-first="desc" title="Pairs the two best asks hold: the smaller of the two sizes">Size</th></tr></thead>
+<th data-sort="size" data-first="desc" title="Pairs the two best asks hold (the smaller of the two sizes) and what they cost; in a depth row, every pair down to it">Size</th></tr></thead>
 <tbody><tr><td class="mkt" colspan="8">The table needs JavaScript.</td></tr></tbody></table></div>
 <footer>Built by the morning routine from the hunt's Kalshi scan and the daily review of each twin's rules. Nothing here is
 bought automatically, and nothing here is financial advice. <a href="/#hunt-kalshi">The hunt's Kalshi part</a> ·
@@ -4612,6 +4639,8 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
   const pct0 = x => (x >= 0 ? '+' : '−') + Math.round(Math.abs(x * 100)).toLocaleString('en-US') + '%';
   const qty = x => x == null ? '–' : Math.floor(x).toLocaleString('en-US');
   const ok = x => x != null && x > 0 && x < 1;
+  const LOT = D.min_lot ?? 1;  // book levels of less than this many shares or contracts are passed over
+  const DEPTH = D.depth || 12;  // ask levels a side kept of each book, for the depth rows
   const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/Copenhagen' });
   const live = s => !s || s === 'active' || s === 'open';
   // Every way round the relation allows (PAIR_WAYS in hunt.py: same rules either way, a wider YES with the other
@@ -4619,11 +4648,30 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
   // end, yearly rate and size; best is the cheapest priced way. A NO's ask is 1 − the YES bid, its size the bid's.
   const WAYS = { same: [['YES', 'NO'], ['NO', 'YES']], wider: [['YES', 'NO']], narrower: [['NO', 'YES']],
                  either: [['YES', 'YES']], exclusive: [['NO', 'NO']] };
+  // The pairs both legs' books hold, cheapest first: walk the two ask ladders (ya/na: [price, size], best first)
+  // together, each step taking as many pairs as the smaller of its two levels has left, at that step's cost after both
+  // fees; the first step is the best asks. avg is the cost of every pair down to a step, all how many there are.
+  const walk = (e, kl, pl, days) => {
+    const K = kl.map(([a, z]) => [+a, +z]).filter(x => ok(x[0])), P = pl.map(([a, z]) => [+a, +z]).filter(x => ok(x[0]));
+    const out = [];
+    let i = 0, j = 0, all = 0, spent = 0;
+    while (i < K.length && j < P.length) {
+      const ka = K[i][0], pa = P[j][0], n = Math.min(K[i][1], P[j][1]);
+      const kc = ka + D.taker * (e.mult || 1) * ka * (1 - ka), pc = pa + (e.fee || 0) * pa * (1 - pa), cost = kc + pc;
+      all += n; spent += n * cost;
+      out.push({ ka, kc, pa, pc, cost, n, all, avg: spent / all, tot: 1 / cost - 1, ann: (1 / cost - 1) * 365 / Math.max(days, D.min_days) });
+      K[i][1] -= n; P[j][1] -= n;
+      if (K[i][1] <= 1e-9) i++;
+      if (P[j][1] <= 1e-9) j++;
+    }
+    return out;
+  };
   const econ = e => {
     const k = e.kq || {}, p = e.pq || {};
-    const kleg = { YES: [k.yes_ask, k.yes_ask_size], NO: [k.no_ask ?? (k.yes_bid != null ? 1 - k.yes_bid : null), k.yes_bid_size] };
-    const pleg = { YES: [p.ask, p.ask_size], NO: [p.bid != null ? 1 - p.bid : null, p.bid_size] };
-    const ways = (WAYS[e.rel] || []).map(([ks, ps]) => ({ ks, ka: kleg[ks][0], kz: kleg[ks][1], ps, pa: pleg[ps][0], pz: pleg[ps][1] }));
+    const kleg = { YES: [k.yes_ask, k.yes_ask_size, k.ya], NO: [k.no_ask ?? (k.yes_bid != null ? 1 - k.yes_bid : null), k.yes_bid_size, k.na] };
+    const pleg = { YES: [p.ask, p.ask_size, p.ya], NO: [p.bid != null ? 1 - p.bid : null, p.bid_size, p.na] };
+    const ways = (WAYS[e.rel] || []).map(([ks, ps]) => ({ ks, ka: kleg[ks][0], kz: kleg[ks][1], kl: kleg[ks][2],
+                                                          ps, pa: pleg[ps][0], pz: pleg[ps][1], pl: pleg[ps][2] }));
     const end = e.kend > e.pend ? e.kend : e.pend;
     const days = Math.max(1, Math.round((Date.parse(end) - Date.parse(today())) / 864e5));
     for (const w of ways) {
@@ -4632,11 +4680,12 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
       w.pc = w.pa + (e.fee || 0) * w.pa * (1 - w.pa);
       w.cost = w.kc + w.pc; w.tot = 1 / w.cost - 1; w.ann = w.tot * 365 / Math.max(days, D.min_days);
       w.size = w.kz != null && w.pz != null ? Math.min(w.kz, w.pz) : null;
+      w.steps = w.kl && w.kl.length && w.pl && w.pl.length ? walk(e, w.kl, w.pl, days) : [];
     }
     const priced = ways.filter(w => w.cost != null).sort((a, b) => a.cost - b.cost);
     return { best: priced[0] || ways[0] || null, other: priced[1] || null };
   };
-  let sortKey = 'ann', sortDir = -1, moved = new Map();
+  let sortKey = 'ann', sortDir = -1, moved = new Map(), depthN = 5;
   const since = D.pairs.reduce((m, e) => e.first < m ? e.first : m, D.day);  // the page's first day: nothing is New then
   const tone = a => a >= 1 ? 'r3' : a >= 0.5 ? 'r2' : a >= D.min_ann ? 'r1' : 'r0';
   const relHow = e => ({ same: 'Same question on both: one leg pays $1, whichever way it goes.',
@@ -4666,10 +4715,28 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
         + (other ? `<div class="sub" title="Kalshi ${other.ks} + Polymarket ${other.ps}">other way ${f3(other.cost)}</div>` : '')
       : '<span class="sub">–</span>';
     const priced = w && w.cost != null;
-    const cls = [priced && w.tot >= D.min_tot && w.ann >= D.min_ann ? 'clear' : '', !priced || w.cost >= 1 ? 'dim' : '', d ? 'moved' : ''].join(' ').trim();
+    // Depth rows: the walk's next steps while a pair still costs under $1 to three decimals (steps of less than LOT
+    // pairs are passed over, but count in the totals under them)
+    const deep = priced && w.cost < 1 ? w.steps.slice(1).filter(s => s.n >= LOT && s.cost < 0.9995).slice(0, depthN) : [];
+    const span = deep.length ? ` rowspan="${deep.length + 1}"` : '';
+    const cls = [priced && w.tot >= D.min_tot && w.ann >= D.min_ann ? 'clear' : '', !priced || w.cost >= 1 ? 'dim' : '',
+                 d ? 'moved' : '', deep.length ? 'deep' : ''].join(' ').trim();
+    let prev = w && w.steps && w.steps[0];
+    const more = deep.map((s, j) => {
+      const r = `<tr class="depth${j === deep.length - 1 ? ' last' : ''}">
+<td><span class="${prev && s.ka === prev.ka ? 'same' : ''}">${px(s.ka)}</span><div class="sub">${f3(s.kc)} with fee</div></td>
+<td><span class="${prev && s.pa === prev.pa ? 'same' : ''}">${px(s.pa)}</span><div class="sub">${f3(s.pc)} with fee</div></td>
+<td><b>${f3(s.cost)}</b><div class="sub" title="The average cost of every pair down to this row">avg ${f3(s.avg)}</div></td>
+<td><b>${pct1(s.tot)}</b><div class="sub" title="What every pair down to this row makes, all together">avg ${pct1(1 / s.avg - 1)}</div></td>
+<td class="${tone(s.ann)}"><b>${pct0(s.ann)}</b></td>
+<td title="This row adds ${qty(s.n)}"><b>${qty(s.all)}</b><div class="sub" title="What every pair down to this row costs, fees in">$${Math.round(s.all * s.avg).toLocaleString('en-US')}</div></td>
+</tr>`;
+      prev = s;
+      return r;
+    }).join('');
     return `<tr class="${cls}">
-<td class="n">${i}</td>
-<td class="mkt"><a href="${esc(e.kurl)}">${esc(e.kname)}</a> <span class="v">Kalshi</span><br>
+<td class="n"${span}>${i}</td>
+<td class="mkt"${span}><a href="${esc(e.kurl)}">${esc(e.kname)}</a> <span class="v">Kalshi</span><br>
 <a href="${esc(e.purl)}">${esc(e.pname)}</a> <span class="v">Polymarket</span>
 <div class="meta">${tags.join('')}</div>${e.why ? `<p class="why" title="${esc(e.why)}">${esc(e.why)}</p>` : ''}</td>
 <td>${w ? leg(w.ks, w.ka, w.kc, w.kz, 'contracts') : '–'}</td>
@@ -4677,8 +4744,8 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
 <td>${cost}</td>
 <td>${priced ? `<b>${pct1(w.tot)}</b>` : '–'}</td>
 <td class="${priced ? tone(w.ann) : ''}">${priced ? `<b>${pct0(w.ann)}</b>` : '–'}</td>
-<td>${priced && w.size != null ? `<b>${qty(w.size)}</b>` : '–'}</td>
-</tr>`;
+<td>${priced && w.size != null ? `<b>${qty(w.size)}</b><div class="sub" title="What they cost, fees in">$${Math.round(w.size * w.cost).toLocaleString('en-US')}</div>` : '–'}</td>
+</tr>${more}`;
   };
   const render = () => {
     for (const e of D.pairs) e.x = econ(e);
@@ -4708,14 +4775,23 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
     render();
   }));
   only.addEventListener('change', render);
+  const depthSel = $('#pairs-depth');
+  try { const v = localStorage.getItem('pairs-depth'); if (v != null && [...depthSel.options].some(o => o.value === v)) depthSel.value = v; } catch (_) {}
+  depthN = +depthSel.value;
+  depthSel.addEventListener('change', () => {
+    depthN = +depthSel.value;
+    try { localStorage.setItem('pairs-depth', depthSel.value); } catch (_) {}
+    render();
+  });
   const chunks = (a, n) => { const o = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
-  const LOT = D.min_lot ?? 1;  // book levels of less than this many shares or contracts are passed over
-  // Kalshi's /markets gives only each market's best level. Where that holds less than LOT, its order book (bids on
-  // each side, best last) gives the best level that holds LOT; an ask is 1 − the other side's bid.
+  // Kalshi's /markets gives only each market's best level, so every market's order book (bids on each side, best
+  // last) is read too: its best levels that hold LOT, and its asks a side (an ask is 1 − the other side's bid).
   const ktop = b => {
-    const best = lv => (lv || []).map(([p, s]) => [+p, +s]).filter(([p, s]) => p > 0 && s >= LOT).reduce((a, x) => !a || x[0] > a[0] ? x : a, null);
-    const y = best(b.yes_dollars), n = best(b.no_dollars), one = x => x ? +(1 - x[0]).toFixed(4) : null;
-    return { yes_bid: y && y[0], no_bid: n && n[0], yes_ask: one(n), no_ask: one(y), yes_bid_size: y && y[1], yes_ask_size: n && n[1] };
+    const lv = l => (l || []).map(([p, s]) => [+p, +s]).filter(([p, s]) => p > 0 && s >= LOT).sort((x, z) => z[0] - x[0]);
+    const y = lv(b.yes_dollars), n = lv(b.no_dollars), one = x => x ? +(1 - x[0]).toFixed(4) : null;
+    const asks = l => l.slice(0, DEPTH).map(([p, s]) => [+(1 - p).toFixed(4), s]);
+    return { yes_bid: y[0] ? y[0][0] : null, no_bid: n[0] ? n[0][0] : null, yes_ask: one(n[0]), no_ask: one(y[0]),
+             yes_bid_size: y[0] ? y[0][1] : null, yes_ask_size: n[0] ? n[0][1] : null, ya: asks(n), na: asks(y) };
   };
   const kalshi = async () => {
     const held = Object.keys((D.book || {}).legs || {});  // the pairs you hold, for their P/L (PNL_JS)
@@ -4727,8 +4803,7 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
     const out = new Map(parts.flat().map(m => [m.ticker, {
       yes_bid: num(m.yes_bid_dollars), yes_ask: num(m.yes_ask_dollars), no_bid: num(m.no_bid_dollars), no_ask: num(m.no_ask_dollars),
       yes_bid_size: num(m.yes_bid_size_fp), yes_ask_size: num(m.yes_ask_size_fp), status: m.status, result: m.result || '' }]));
-    const thin = [...out].filter(([, q]) => [q.yes_bid_size, q.yes_ask_size].some(s => s != null && s < LOT)).map(([t]) => t);
-    await Promise.all(chunks(thin, 50).map(async c => {
+    await Promise.all(chunks([...out.keys()], 50).map(async c => {
       try {
         const r = await fetch(`${D.proxy}/orderbooks?${c.map(t => 'tickers=' + encodeURIComponent(t)).join('&')}`, { cache: 'no-store' });
         if (!r.ok) return;
@@ -4750,7 +4825,8 @@ bought automatically, and nothing here is financial advice. <a href="/#hunt-kals
       const bids = (b.bids || []).map(o => [+o.price, +o.size]).filter(o => o[1] >= LOT).sort((x, y) => y[0] - x[0]);
       const asks = (b.asks || []).map(o => [+o.price, +o.size]).filter(o => o[1] >= LOT).sort((x, y) => x[0] - y[0]);
       return [b.asset_id, { bid: bids.length ? bids[0][0] : null, bid_size: bids.length ? bids[0][1] : null,
-                            ask: asks.length ? asks[0][0] : null, ask_size: asks.length ? asks[0][1] : null }];
+                            ask: asks.length ? asks[0][0] : null, ask_size: asks.length ? asks[0][1] : null,
+                            ya: asks.slice(0, DEPTH), na: bids.slice(0, DEPTH).map(([q, z]) => [+(1 - q).toFixed(4), z]) }];
     }));
   };
   const refresh = async () => {
