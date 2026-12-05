@@ -17,6 +17,10 @@ Live at https://morningbrief.dorup.dk (Vercel project `nothing-ever-happens-book
   Weather and Closed have no tab. It sticks to the top of the window, and `NAV_JS` lights the tab of the section being
   read: in a part without one, the tab of the part around it (Hunt), or none. Every part of the page shares one column, up to 1304px wide.
   Trades and the biggest movers are printed (`trade:` and `mover:` lines) for the routine's summary, not shown.
+- Pairs left out (2026-12-05, Mads's request): a Polymarket position that is or was a leg of a cross-venue pair
+  (`st['paired']`, below) is not in the brief's positions, summary totals, 24h change or Profit/Loss line.
+  `load_paired()` reads the tokens from `hunt/work/state.json`; `trade:` lines for them end "(pair leg: on the pairs
+  page)". The pairs page has them with their Kalshi legs and the pairs' own P/L.
 - Sell value (2026-11-20): Value and the P/L follow Polymarket and price positions at the mid, which on a thin book
   can sit far above any buyer. So the summary's **Sell now** and the Positions table's footer (or, without the hunt, the page's own table's Sell now column) show what
   selling each whole position now would bring: `sell_fill()` takes the bids from the best one down to `SELL_DEPTH`
@@ -30,6 +34,10 @@ Live at https://morningbrief.dorup.dk (Vercel project `nothing-ever-happens-book
   the marks the P/L snapshots use. `python3 pnl.py` prints the swings; if the API fails, the brief builds without the card.
   The top menu's Refresh redoes `build()` in the browser (a JavaScript copy in `pnl.py`'s `JS`, fed the same
   constants, rules and labels through `#pnl-cfg`), so a change to the Python build needs the same change there.
+  The pairs' Polymarket legs (`exclude`, also in `#pnl-cfg`) are taken out of the line: `without_pairs()` subtracts
+  their rebuilt P/L (`Book.paired()`) at the hour each value was recorded, and `Book.total()` and `drivers()` leave
+  them out of the estimate, the filled gaps and the swings. The card's head says "Pairs left out →" (to `/pairs/`), or
+  "Pairs included" when the rebuild failed and the line still has them.
   The card has no button of its own; a line in its head shows the redraw's progress. The API records a new P/L value only every few hours
   (often 5–13 h apart). Once the last one is `STALE` (3 h) old, the line carries on as a dashed estimate to now:
   that value, moved hour by hour by what every position has done since (`Book.total()`, the same fills and prices
@@ -276,12 +284,13 @@ Kalshi NO on `KXLUTNICKOUT-26SEP-27APR01` against 150 Polymarket YES on "Lutnick
   converged, unwind** below that; **Pair unbalanced** when Kalshi's count and the Polymarket legs' total differ by a
   contract and more than 1%. A paired leg's own fair value plays no part, so the brief never calls one leg of a hedge
   a sell.
-- **On the page.** In the Positions table the paired row has a "Pair: Kalshi NO 150 @ 0.61" badge ("895 of 1,195"
-  where the Kalshi position hedges several legs), Fair reads "Pair",
-  Rec, Hold vs sell, Per yr and $ edge are the pair's, and the line under it tells the pair in words. Value, 24h and the
-  P/L chart still count only the Polymarket leg. Refresh redoes the Polymarket leg at live prices and keeps the Kalshi
-  leg's built sell price (Kalshi's API sends browsers no CORS headers; the pairs page below gets round that through
-  the site's own `/kalshi-api/markets`). The Kalshi tab opens with
+- **Once paired, always.** `note_paired()` (end of `sync_kalshi`, and `pair`) records every leg in `st['paired']`:
+  `poly` by the held side's token (pid, condition id, Kalshi ticker, name, side, since), `kalshi` by ticker. Entries
+  stay when the pair closes or loses a leg, so its whole history stays with the pairs; only `pair --drop` takes a leg
+  out (`unpair()`). A market's whole history goes with it, its weeks held alone before the Kalshi leg included.
+- **On the page.** Since 5 Dec 2026 (Mads's request) the paired legs are out of the brief's Positions table, its
+  totals and Profit/Loss (`cmd_build` splits `held` from `pheld`; the Positions note links `/pairs/#pairs-mine`), and
+  `build` prints them as `pair` lines before the `held` ones. The Refresh stamp counts them as pair legs. The Kalshi tab opens with
   "Your pairs" (one row per Kalshi position with every Polymarket leg it hedges: cost, pays at least, locked, sell
   now, left, Rec), and a candidate pair you hold is tagged Held. `summary.json` has `pairs` and `kalshi_account`.
 
@@ -297,6 +306,16 @@ it ("All pairs ↗"), and so does the Kalshi part.
   reviewed yet waits; related ones are tagged "Related market"), plus the pairs you hold. An entry keeps its first day and the last scan that matched it (`seen`), so a pair that drops out of one
   morning's scan (its spread left the bars) stays, tagged "Last seen". It goes once the later of its two ends has
   passed, `PAIRS_KEEP_DAYS` (30) after it was last seen, or when a review calls the rules different.
+- **Your pairs, first.** A Profit/Loss card (`#pairs-pnl`) and a row per pair (`#pairs-mine`, `pair_rows()`), open or
+  closed. `pair_book()` rebuilds each pair from both venues' fills: Polymarket's `/v2/activity?condition=` (cash with
+  the fee, `usdc_size`; a redemption as a sale at its payout) priced by `/v2/prices-history`, and Kalshi's
+  `/portfolio/fills` (read-only key; in YES terms, as Kalshi nets NO against YES, less each fill's `fee_cost`) priced
+  by the hourly candlesticks' bid/ask midpoint, the payout once settled. P/L at a moment = cash so far + holdings ×
+  price then, hourly over the last month and 6-hourly before. Without the Kalshi key there is no card. The rows have
+  Cost (what both legs' fills paid, fees in), Value (at the midpoints), P/L, Locked (`pair_whole()`, with the card's
+  total), Sell now, Left and Rec. Refresh prices the held legs at live midpoints (Kalshi's quotes, each leg's own
+  Polymarket book; a leg without a quote keeps the build's price), redoes the rows and adds that as the chart's last
+  point. Hover shows each pair's part. `pairs P/L:` lines print each pair and the total, now and over 24 h.
 - **The page.** `build` writes `site/pairs/index.html` with the pairs as a JSON block, at prices fetched during the build
   (Kalshi's quotes, Polymarket's books, and each twin's YES token from Gamma). Its script works out, for each pair, every
   way round its relation allows, at the best asks: each leg with its fee, the cost, return, yearly rate to the later

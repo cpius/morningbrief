@@ -89,11 +89,28 @@ def sell_fill(bids, size):
     return size - left, cash
 
 
+def load_paired():
+    """The Polymarket tokens that are or were a cross-venue pair's leg (hunt.py's note_paired(), in the hunt's state).
+    Since 5 Dec 2026 (Mads's request) the brief leaves them out of its positions, totals and Profit/Loss: the pairs
+    page (/pairs/) has the pairs, both venues, with their own P/L."""
+    try:
+        with open(os.path.join(HERE, 'hunt', 'work', 'state.json')) as fh:
+            return set(((json.load(fh).get('paired') or {}).get('poly') or {}))
+    except (OSError, ValueError):
+        print('  pairs: no hunt state, so no pair legs are left out')
+        return set()
+
+
+PAIRED = load_paired()
+
 # ---- fetch ---------------------------------------------------------------
 # Data API v2: snake_case rows; the default OPEN status includes redeemable winners, filter_amount is v1's sizeThreshold
-positions = pages(f'https://data-api.polymarket.com/v2/positions?user={WALLET}&limit=500&filter_amount=0.1')
+positions_all = pages(f'https://data-api.polymarket.com/v2/positions?user={WALLET}&limit=500&filter_amount=0.1')
+positions = [p for p in positions_all if p['token_id'] not in PAIRED]  # the pairs' legs are on the pairs page
 activity_all = pages(f'https://data-api.polymarket.com/v2/activity?user={WALLET}&start={NOW - TRADE_DAYS * 86400}&limit=500')
-activity = [a for a in activity_all if a['timestamp'] >= T0]
+activity = [a for a in activity_all if a['timestamp'] >= T0 and a.get('token_id') not in PAIRED]
+if len(positions) < len(positions_all):
+    print(f'  pairs: {len(positions_all) - len(positions)} pair legs left out of the positions, totals and Profit/Loss')
 
 flows = defaultdict(lambda: dict(buy_sh=0.0, buy_cash=0.0, sell_sh=0.0, sell_cash=0.0))
 meta = {}
@@ -682,13 +699,14 @@ def print_trades(trades):
         verb = 'Bought' if g['side'] == 'BUY' else 'Sold'
         fills = f"{g['fills']} fills" if g['fills'] > 1 else '1 fill'
         print(f"  trade: {when(g['t1'])} {verb} {g['shares']:,.2f} {g['outcome']} {short(g['title'])} at {cents(g['price'])}"
-              f" ({fills}), now {cents(g['now']) if g['now'] is not None else '?'}")
+              f" ({fills}), now {cents(g['now']) if g['now'] is not None else '?'}"
+              + (' (pair leg: on the pairs page)' if g['token_id'] in PAIRED else ''))
 
 
 def pnl_section():
     """Polymarket's Profit/Loss chart with its swings labelled (pnl.py); the brief still builds without it."""
     try:
-        return pnl.section(get, pages, WALLET, NOW)
+        return pnl.section(get, pages, WALLET, NOW, exclude=PAIRED)
     except Exception as e:
         print(f'  pnl: chart left out ({type(e).__name__}: {e})')
         return ''
