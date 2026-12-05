@@ -35,7 +35,7 @@ BOT_WWW = os.path.join(HERE, 'bot', 'www')
 BOT_API = os.path.join(HERE, 'bot', 'api')
 # The site's vercel.json, sent with every deploy (it isn't a file under site/, and the live site doesn't serve it):
 # /kalshi-api/markets forwards to Kalshi's public /markets (and /markets/orderbooks, for markets whose best level holds
-# less than one contract), so the pairs page (/pairs/) can fetch Kalshi's quotes. Kalshi's
+# fewer than hunt.PAIR_MIN_LOT contracts), so the pairs page (/pairs/) can fetch Kalshi's quotes. Kalshi's
 # API sends browsers no CORS headers; through the rewrite the request is the site's own.
 VERCEL_JSON = {'rewrites': [{'source': '/kalshi-api/markets',
                              'destination': 'https://api.elections.kalshi.com/trade-api/v2/markets'},
